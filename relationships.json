@@ -1,0 +1,32 @@
+[
+  {
+    "parent_table": "tblMessages",
+    "parent_column": "ConversationId",
+    "child_table": "tblConversation",
+    "child_column": "ConversationId"
+  },
+  {
+    "parent_table": "tblChatQuery",
+    "parent_column": "ConversationId",
+    "child_table": "tblConversation",
+    "child_column": "ConversationId"
+  },
+  {
+    "parent_table": "tblMessageLog",
+    "parent_column": "ConversationId",
+    "child_table": "tblConversation",
+    "child_column": "ConversationId"
+  },
+  {
+    "parent_table": "tblChatQuery",
+    "parent_column": "MessageId",
+    "child_table": "tblMessages",
+    "child_column": "MessageId"
+  },
+  {
+    "parent_table": "tblMessageLog",
+    "parent_column": "MessageId",
+    "child_table": "tblMessages",
+    "child_column": "MessageId"
+  }
+]

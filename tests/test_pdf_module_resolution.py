@@ -1,0 +1,1960 @@
+from types import SimpleNamespace
+
+from pipeline.pdf_rag import (
+    PDF_NOT_FOUND_MESSAGE,
+    PDFRAGService,
+    _answer_contract_prompt_rules,
+    _clean_pdf_answer,
+    _deduplicate_image_docs,
+    _image_matches_module,
+    _ground_visual_support,
+    _ground_answer_contract,
+    _hybrid_retrieval_diagnostics,
+    _normalize_answer_contract,
+    _normalize_markdown_lists,
+    _pdf_memory_context,
+    _select_images_for_visual_support,
+    _shown_image_identities,
+    _scope_followup_query,
+    _screen_navigation_actions,
+    _workflow_ui_controls,
+    _workflow_ui_controls_from_context,
+    _merge_workflow_route,
+    _semantic_repetition_pairs,
+)
+from pipeline.workflow_metadata import serialize_workflow_routes, workflow_route_id
+from memory.session_manager import ConversationSession
+
+
+def _doc(title: str, section: str, topic: str = "summary"):
+    return SimpleNamespace(
+        page_content=f"[MODULE: {title} | SECTION: OVERVIEW | TOPIC: {topic}]",
+        metadata={"section": section, "topic": topic, "type": "text"},
+    )
+
+
+def _image_doc(identity: str):
+    return SimpleNamespace(
+        page_content="A relevant ERP screen.",
+        metadata={
+            "type": "image_caption",
+            "image_hash": identity,
+            "image_path": f"{identity}.png",
+        },
+    )
+
+
+def _service():
+    return object.__new__(PDFRAGService)
+
+
+def _service_with_docs(*docs):
+    service = _service()
+    service._vector_store = SimpleNamespace(
+        docstore=SimpleNamespace(_dict={str(i): doc for i, doc in enumerate(docs)})
+    )
+    return service
+
+
+def test_revision_title_beats_similarly_named_quotation_modules():
+    scored_docs = [
+        (_doc("QUOTATION INQUIRY SUMMARY", "quotation inquiry"), 0.3),
+        (_doc("QUOTATION REVISION SUMMARY", "quotation"), 0.4),
+        (_doc("QUOTATION STATUS SUMMARY", "quotation status summary"), 0.5),
+    ]
+
+    selected = _service()._select_best_module_title(
+        "give me detail about the quotation revision", scored_docs,
+    )
+
+    assert selected == "QUOTATION REVISION SUMMARY"
+
+
+def test_hybrid_diagnostics_detect_strong_module_and_document_agreement():
+    first = _doc("PRODUCT OFFER", "product offer", "overview")
+    first.metadata["parent_id"] = "offer-1"
+    second = _doc("PRODUCT OFFER", "product offer", "guide")
+    second.metadata["parent_id"] = "offer-2"
+    dense_only = _doc("PRODUCT OFFER", "product offer", "header")
+    dense_only.metadata["parent_id"] = "offer-3"
+    sparse_only = _doc("PRODUCT OFFER", "product offer", "footer")
+    sparse_only.metadata["parent_id"] = "offer-4"
+
+    diagnostics = _hybrid_retrieval_diagnostics(
+        [(first, 0.1), (second, 0.2), (dense_only, 0.3)],
+        [first, second, sparse_only],
+        depth=3,
+        min_module_support=0.60,
+        min_document_overlap=0.40,
+    )
+
+    assert diagnostics["strong_agreement"] is True
+    assert diagnostics["module_title"] == "PRODUCT OFFER"
+    assert diagnostics["document_overlap"] > 0.60
+
+
+def test_hybrid_diagnostics_rejects_cross_module_agreement():
+    product = _doc("PRODUCT OFFER", "product offer", "overview")
+    summary = _doc("PRODUCT OFFER SUMMARY", "product offer", "summary")
+
+    diagnostics = _hybrid_retrieval_diagnostics(
+        [(product, 0.1)],
+        [summary],
+        depth=1,
+        min_module_support=0.60,
+        min_document_overlap=0.0,
+    )
+
+    assert diagnostics["strong_agreement"] is False
+
+
+def test_reranker_candidates_are_module_filtered_and_bounded():
+    service = _service()
+    target_docs = [
+        (_doc("PRODUCT OFFER", "product offer", "guide"), 0.1 + index * 0.01)
+        for index in range(12)
+    ]
+    other_docs = [
+        (_doc("SALES INVOICE", "invoice", "overview"), 0.4),
+        (_doc("QUOTATION", "quotation", "overview"), 0.5),
+    ]
+
+    candidates, module = service._prepare_reranker_candidates(
+        "explain product offer",
+        target_docs + other_docs,
+        explicit_module_title="PRODUCT OFFER",
+    )
+
+    assert module == "PRODUCT OFFER"
+    assert len(candidates) == 10
+    assert all(
+        "PRODUCT OFFER" in doc.page_content
+        for doc, _score in candidates
+    )
+
+
+def test_reranker_skip_requires_agreement_with_resolved_module():
+    diagnostics = {
+        "strong_agreement": True,
+        "module_title": "PRODUCT OFFER",
+        "document_overlap": 0.8,
+    }
+
+    assert PDFRAGService._should_skip_reranker(
+        diagnostics,
+        "PRODUCT OFFER",
+    ) is True
+    assert PDFRAGService._should_skip_reranker(
+        diagnostics,
+        "PRODUCT OFFER SUMMARY",
+    ) is False
+
+
+def test_summary_qualifier_selects_the_summary_parent():
+    scored_docs = [
+        (_doc("RECEIVABLE INVOICE SUMMARY", "invoice"), 0.2),
+        (_doc("RECEIVABLE INVOICE", "invoice", "overview"), 0.3),
+    ]
+
+    selected = _service()._select_best_module_title(
+        "give me detail about the receivable invoice summary", scored_docs,
+    )
+
+    assert selected == "RECEIVABLE INVOICE SUMMARY"
+
+
+def test_explicit_summary_form_title_beats_its_parent_form():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION INQUIRY SUMMARY", "quotation inquiry", "summary"),
+    )
+
+    assert service.resolve_explicit_module_title(
+        "explain the quotation inquiry summary"
+    ) == "QUOTATION INQUIRY SUMMARY"
+
+
+def test_inline_emphasized_fields_are_rendered_as_separate_markdown_items():
+    answer = (
+        "Fill in the invoice fields:\n"
+        "- *Invoice No* - *Customer Name* (required) - *Salesman* - *Net Total*"
+    )
+
+    assert _normalize_markdown_lists(answer) == (
+        "Fill in the invoice fields:\n"
+        "- *Invoice No*\n"
+        "- *Customer Name* (required)\n"
+        "- *Salesman*\n"
+        "- *Net Total*"
+    )
+
+
+def test_inline_asterisk_fields_are_rendered_as_separate_markdown_items():
+    answer = (
+        "The report includes these fields: * Report Title * Export to Excel option "
+        "* Action Icons * Column Headers * Summary Totals"
+    )
+
+    assert _normalize_markdown_lists(answer) == (
+        "The report includes these fields:\n"
+        "- Report Title\n"
+        "- Export to Excel option\n"
+        "- Action Icons\n"
+        "- Column Headers\n"
+        "- Summary Totals"
+    )
+
+
+def test_markdown_list_normalizer_preserves_ordinary_emphasis():
+    answer = "The *Sales Invoice* form records a customer invoice."
+
+    assert _normalize_markdown_lists(answer) == answer
+
+
+def test_answer_contract_defaults_to_brief_intent_scope():
+    assert _normalize_answer_contract({}, ["field_info"]) == {
+        "aspects": ["overview"],
+        "detail_level": "brief",
+        "visual_support": "none",
+    }
+
+
+def test_brief_answer_contract_blocks_unrequested_steps():
+    rules = _answer_contract_prompt_rules({
+        "aspects": ["purpose"],
+        "detail_level": "brief",
+    })
+
+    assert "Requested answer aspects: purpose" in rules
+    assert "Do not provide creation, usage, or navigation steps" in rules
+    assert "no more than 120 words" in rules
+
+
+def test_visual_support_defaults_to_none_and_rejects_unknown_values():
+    assert _normalize_answer_contract(
+        {"aspects": ["procedure"], "visual_support": "always"},
+        ["create"],
+    )["visual_support"] == "none"
+
+
+def test_visual_support_requires_grounded_semantic_evidence():
+    ordinary_procedure = {
+        "aspects": ["procedure"],
+        "visual_support": "helpful",
+        "visual_need": "spatial_interface_question",
+        "visual_evidence": "",
+    }
+    spatial_question = {
+        "aspects": ["fields"],
+        "visual_support": "helpful",
+        "visual_need": "spatial_interface_question",
+        "visual_evidence": "where is the source control",
+    }
+
+    assert _ground_visual_support(
+        ordinary_procedure,
+        ordinary_procedure,
+        "give me the steps to create an invoice",
+    )["visual_support"] == "none"
+    assert _ground_visual_support(
+        spatial_question,
+        spatial_question,
+        "where is the source control on this form",
+    )["visual_support"] == "helpful"
+
+
+def test_required_visual_needs_explicit_request_evidence():
+    contract = {
+        "aspects": ["overview"],
+        "visual_support": "required",
+        "visual_need": "explicit_visual_request",
+        "visual_evidence": "show me a screenshot",
+    }
+
+    assert _ground_visual_support(
+        contract,
+        contract,
+        "show me a screenshot of the invoice form",
+    )["visual_support"] == "required"
+
+
+def test_live_screen_action_is_grounded_separately_from_image_support():
+    raw_contract = {
+        "aspects": ["overview"],
+        "visual_support": "none",
+        "screen_action": "open",
+        "screen_evidence": "visualize me quotation inquiry summary form",
+    }
+
+    contract = _ground_answer_contract(
+        raw_contract,
+        ["field_info"],
+        "can you visualize me quotation inquiry summary form",
+    )
+
+    assert contract["screen_action"] == "open"
+    assert "navigation" in contract["aspects"]
+    assert contract["visual_support"] == "none"
+    assert "permission-aware Open action" in _answer_contract_prompt_rules(contract)
+
+
+def test_live_screen_action_rejects_evidence_not_present_in_request():
+    contract = _ground_answer_contract(
+        {
+            "aspects": ["overview"],
+            "screen_action": "open",
+            "screen_evidence": "show me the page",
+        },
+        ["field_info"],
+        "explain the quotation form",
+    )
+
+    assert "screen_action" not in contract
+
+
+def test_visual_policy_does_not_attach_images_when_not_needed():
+    image = _image_doc("screen-a")
+
+    assert _select_images_for_visual_support(
+        [image],
+        {"aspects": ["purpose"], "visual_support": "none"},
+        [],
+    ) == []
+
+
+def test_screen_navigation_action_contains_no_deployment_route():
+    assert _screen_navigation_actions("  SALES   INVOICE  ") == [{
+        "type": "erp_screen",
+        "screen_name": "SALES INVOICE",
+        "open_in": "new_tab",
+    }]
+    assert _screen_navigation_actions("** **SALES** **INVOICE** **") == [{
+        "type": "erp_screen",
+        "screen_name": "SALES INVOICE",
+        "open_in": "new_tab",
+    }]
+    assert _screen_navigation_actions("") == []
+
+
+def test_navigate_intent_prefers_live_screen_action_over_document_images():
+    contract = _ground_answer_contract(
+        {
+            "aspects": ["overview"],
+            "visual_support": "required",
+            "visual_need": "explicit_visual_request",
+            "visual_evidence": "show me that page",
+        },
+        ["field_info", "navigate"],
+        "explain the quotation form and show me that page",
+    )
+
+    assert "navigation" in contract["aspects"]
+    assert contract["visual_support"] == "none"
+    assert "permission-aware Open action" in _answer_contract_prompt_rules(contract)
+
+
+def test_screen_navigation_action_preserves_index_derived_aliases():
+    assert _screen_navigation_actions(
+        "QUOTATION CREATION",
+        ["quotation", "quotation", "QUOTATION CREATION"],
+    ) == [{
+        "type": "erp_screen",
+        "screen_name": "QUOTATION CREATION",
+        "open_in": "new_tab",
+        "screen_aliases": ["quotation"],
+    }]
+
+
+def test_helpful_visual_is_not_repeated_in_followup_history():
+    image = _image_doc("screen-a")
+    contract = {"aspects": ["procedure"], "visual_support": "helpful"}
+
+    assert _select_images_for_visual_support([image], contract, []) == [image]
+    history = [{"q": "first", "a": "answer", "image_hashes": ["screen-a"]}]
+    assert _shown_image_identities(history) == {"screen-a"}
+    assert _select_images_for_visual_support([image], contract, history) == []
+
+
+def test_required_visual_can_repeat_an_explicitly_requested_image():
+    image = _image_doc("screen-a")
+    history = [{"q": "first", "a": "answer", "image_hashes": ["screen-a"]}]
+
+    assert _select_images_for_visual_support(
+        [image],
+        {"aspects": ["overview"], "visual_support": "required"},
+        history,
+    ) == [image]
+
+
+def test_required_visual_returns_only_the_best_ranked_image():
+    best = _image_doc("screen-best")
+    alternatives = [_image_doc("screen-b"), _image_doc("screen-c")]
+
+    assert _select_images_for_visual_support(
+        [best, *alternatives],
+        {"aspects": ["overview"], "visual_support": "required"},
+        [],
+    ) == [best]
+
+
+def test_pdf_exchange_persists_rendered_image_identities():
+    session = ConversationSession("visual-history")
+
+    session.add_pdf_exchange(
+        "show the form",
+        "Form summary",
+        "FORM",
+        "overview",
+        images=[{"content_hash": "screen-a", "path": "/pdf-images/a.png"}],
+    )
+
+    assert session.pdf_chat_history == [{
+        "q": "show the form",
+        "a": "Form summary",
+        "section": "FORM",
+        "topic": "overview",
+        "seen_image_hashes": ["screen-a"],
+    }]
+
+    session.add_pdf_exchange("what is it used for", "Purpose summary")
+
+    assert session.pdf_chat_history[-1]["seen_image_hashes"] == ["screen-a"]
+
+
+def test_pdf_memory_retains_older_turns_beyond_recent_history_window():
+    session = ConversationSession("long-pdf-history")
+    for index in range(1, 9):
+        session.add_pdf_exchange(
+            f"question {index}",
+            f"answer {index}",
+            "QUOTATION INQUIRY",
+            f"topic {index}",
+        )
+
+    assert len(session.pdf_chat_history) == 3
+    assert session.pdf_chat_history[0]["q"] == "question 6"
+    assert session.pdf_conversation_memory["total_turns"] == 8
+    assert len(session.pdf_conversation_memory["documents"]) == 1
+
+    context = _pdf_memory_context(
+        session.pdf_conversation_memory,
+        "QUOTATION INQUIRY",
+        len(session.pdf_chat_history),
+    )
+    assert "question 5" in context
+    assert "question 8" not in context
+
+
+def test_pdf_memory_tracks_document_order_and_topic_switches():
+    session = ConversationSession("pdf-document-trail")
+    session.add_pdf_exchange("explain form A", "A overview", "FORM A", "overview")
+    session.add_pdf_exchange("explain form B", "B overview", "FORM B", "overview")
+    session.add_pdf_exchange("show fields", "A fields", "FORM A", "fields")
+
+    memory = session.pdf_conversation_memory
+    documents = {item["title"]: item for item in memory["documents"]}
+    assert set(documents) == {"FORM A", "FORM B"}
+    assert documents["FORM A"]["topics"] == ["overview", "fields"]
+    assert [item["title"] for item in memory["document_trail"]] == [
+        "FORM A",
+        "FORM B",
+        "FORM A",
+    ]
+
+
+def test_pdf_context_reset_can_preserve_or_erase_long_term_memory():
+    session = ConversationSession("pdf-reset")
+    session.add_pdf_exchange("explain form", "Overview", "FORM", "overview")
+
+    session.clear_pdf_context(clear_memory=False)
+    assert session.pdf_chat_history == []
+    assert session.pdf_conversation_memory["total_turns"] == 1
+
+    session.clear_pdf_context(clear_memory=True)
+    assert session.pdf_conversation_memory == {}
+
+
+def test_pdf_memory_survives_structured_session_serialization():
+    session = ConversationSession("pdf-persistence-source")
+    session.add_pdf_exchange("explain form", "Overview", "FORM", "overview")
+    session.sync_context()
+
+    restored = ConversationSession("pdf-persistence-target")
+    restored.context = type(session.context).from_dict(session.context.to_dict())
+    restored.hydrate_from_context()
+
+    assert restored.pdf_conversation_memory == session.pdf_conversation_memory
+
+
+def test_broad_family_query_does_not_choose_a_sibling_module():
+    scored_docs = [
+        (_doc("QUOTATION INQUIRY SUMMARY", "quotation inquiry"), 0.2),
+        (_doc("QUOTATION REVISION SUMMARY", "quotation"), 0.3),
+        (_doc("QUOTATION STATUS SUMMARY", "quotation status summary"), 0.4),
+    ]
+
+    selected = _service()._select_best_module_title("tell me about quotation", scored_docs)
+
+    assert selected is None
+
+
+def test_confident_parent_lock_accepts_a_single_evidence_chunk():
+    target = _doc("RECEIVABLE INVOICE", "invoice", "overview")
+    other = _doc("RECEIVABLE INVOICE SUMMARY", "invoice")
+
+    locked = _service()._lock_to_module_title([(target, 0.2), (other, 0.3)], "RECEIVABLE INVOICE")
+
+    assert locked == [(target, 0.2)]
+
+
+def test_explicit_current_title_makes_local_pronoun_self_contained():
+    service = _service_with_docs(
+        _doc("SALES COMMISSION", "credit note", "overview"),
+        _doc("AGED A/R", "proforma invoice", "overview"),
+        _doc("INVOICE TRADING SUMMARY", "invoice"),
+    )
+
+    assert service.resolve_explicit_module_title(
+        "what is the invoice trading summary and give me its step by step guide"
+    ) == "INVOICE TRADING SUMMARY"
+    assert service.resolve_explicit_module_title(
+        "what is aged a/r and why is it used"
+    ) == "AGED A/R"
+
+
+def test_unresolved_pronoun_does_not_invent_a_current_module():
+    service = _service_with_docs(
+        _doc("SALES COMMISSION", "credit note", "overview"),
+        _doc("AGED A/R", "proforma invoice", "overview"),
+    )
+
+    assert service.resolve_explicit_module_title("what is it used for") is None
+
+
+def test_pdf_turn_resolver_keeps_related_control_question_in_prior_form(monkeypatch):
+    captured = {}
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"relation":"pdf_followup","standalone_query":'
+            '"In the Sales Return form, what is the Trading Invoice button used for?"}'
+        )))]
+    )
+
+    def create(**kwargs):
+        captured.update(kwargs)
+        return response
+
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr("utils.token_tracker.update_token_counts", lambda *_args, **_kwargs: None)
+
+    result = service.resolve_pdf_turn(
+        "what is the use of trading invoice button in that",
+        {
+            "last_pdf_query": "explain the Sales Return form and how to create it",
+            "last_pdf_section": "SALES RETURN",
+            "pdf_chat_history": [{
+                "q": "explain the Sales Return form and how to create it",
+                "a": "The Sales Return form records customer returns.",
+            }],
+            "pdf_conversation_memory": {
+                "version": 1,
+                "total_turns": 6,
+                "active_document": "SALES RETURN",
+                "active_topic": "overview",
+                "document_trail": [
+                    {"turn": 1, "title": "SALES INVOICE", "topic": "overview"},
+                    {"turn": 4, "title": "SALES RETURN", "topic": "overview"},
+                ],
+                "documents": [{
+                    "title": "SALES INVOICE",
+                    "topics": ["overview"],
+                    "first_seen_turn": 1,
+                    "last_seen_turn": 2,
+                    "last_question": "explain sales invoice",
+                    "answer_summary": "Sales Invoice overview.",
+                }],
+            },
+        },
+    )
+
+    assert result["relation"] == "pdf_followup"
+    assert "Sales Return form" in result["standalone_query"]
+    assert "Trading Invoice button" in result["standalone_query"]
+    assert "previous_section" in captured["messages"][1]["content"]
+    assert "older_documentation_memory" in captured["messages"][1]["content"]
+    assert "SALES INVOICE" in captured["messages"][1]["content"]
+
+
+def test_pdf_turn_resolver_can_identify_new_documentation_topic(monkeypatch):
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"relation":"pdf_new","standalone_query":"How do I create a Credit Note?"}'
+        )))]
+    )
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: response)
+        )
+    )
+    monkeypatch.setattr("utils.token_tracker.update_token_counts", lambda *_args, **_kwargs: None)
+
+    result = service.resolve_pdf_turn(
+        "how do I create a credit note",
+        {"last_pdf_query": "how to create a sales return", "last_pdf_section": "SALES RETURN"},
+    )
+
+    assert result == {
+        "relation": "pdf_new",
+        "standalone_query": "How do I create a Credit Note?",
+    }
+
+
+def test_explicit_document_title_overrides_incorrect_followup_classification():
+    invoice_trading = _doc("INVOICE TRADING SUMMARY", "invoice", "summary")
+    receivable = _doc("RECEIVABLE INVOICE SUMMARY", "invoice", "summary")
+    service = _service_with_docs(invoice_trading, receivable)
+    service._workflow_routes = []
+    service._module_title_inventory = None
+
+    result = service.resolve_pdf_turn(
+        "explain me about the receivable invoice summary",
+        {
+            "last_pdf_query": "explain me about the invoice trading summary form",
+            "last_pdf_section": "INVOICE TRADING SUMMARY",
+        },
+    )
+
+    assert result == {
+        "relation": "pdf_new",
+        "standalone_query": "explain me about the receivable invoice summary",
+    }
+
+
+def test_ambiguous_new_catalog_titles_do_not_inherit_active_document():
+    service = _service_with_docs(
+        _doc("RECEIVABLE INVOICE", "invoice", "overview"),
+        _doc("QUOTATION INQUIRY SUMMARY", "quotation inquiry", "summary"),
+        _doc("INVOICE SUMMARY - ALL", "invoice", "summary"),
+    )
+    service._workflow_routes = []
+    service._module_title_inventory = None
+
+    result = service.resolve_pdf_turn(
+        "explain me about the inquiry summary all",
+        {
+            "last_pdf_query": "how to create receivable invoices",
+            "last_pdf_section": "RECEIVABLE INVOICE",
+        },
+    )
+
+    assert result == {
+        "relation": "pdf_new",
+        "standalone_query": "explain me about the inquiry summary all",
+    }
+
+
+def test_indexed_section_alias_can_identify_a_new_visible_form_name():
+    service = _service_with_docs(
+        _doc("ORDER REQUEST SUMMARY", "order request", "summary"),
+        _doc("ORDER CREATION", "order", "overview"),
+        _doc("ORDER REVISION SUMMARY", "order", "summary"),
+    )
+    service._workflow_routes = []
+    service._module_title_inventory = None
+
+    result = service.resolve_pdf_turn(
+        "explain me about the order form",
+        {
+            "last_pdf_query": "explain the order request summary",
+            "last_pdf_section": "ORDER REQUEST SUMMARY",
+        },
+    )
+
+    assert result == {
+        "relation": "pdf_new",
+        "standalone_query": "explain me about the order form",
+    }
+
+
+def test_explicit_summary_document_replaces_stale_parent_scope():
+    service = _service_with_docs(
+        _doc("REQUEST", "request", "overview"),
+        _doc("REQUEST SUMMARY", "request", "summary"),
+    )
+    service._workflow_routes = []
+    service._module_title_inventory = None
+
+    selected = service._effective_forced_module_title(
+        "REQUEST summary tab and steps",
+        "REQUEST",
+        "REQUEST SUMMARY",
+    )
+
+    assert selected == "REQUEST SUMMARY"
+
+
+def test_workflow_control_reference_does_not_replace_active_target_scope():
+    service = _service_with_docs(
+        _doc("TARGET DOCUMENT", "target document", "overview"),
+        _doc("SOURCE DOCUMENT", "source document", "overview"),
+    )
+    service._module_title_inventory = None
+    service._workflow_routes = [{
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+    }]
+
+    selected = service._effective_forced_module_title(
+        "what is the Source Document button used for",
+        "TARGET DOCUMENT",
+        "SOURCE DOCUMENT",
+    )
+
+    assert selected == "TARGET DOCUMENT"
+
+
+def test_indexed_workflow_control_name_can_remain_in_active_form(monkeypatch):
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"relation":"pdf_followup","standalone_query":'
+            '"What is the Trading Invoice button used for in Sales Return?"}'
+        )))]
+    )
+    sales_return = _doc("SALES RETURN", "sales return", "overview")
+    trading_invoice = _doc("TRADING INVOICE", "invoice", "overview")
+    service = _service_with_docs(sales_return, trading_invoice)
+    service._module_title_inventory = None
+    service._workflow_routes = [{
+        "target": "Sales Return",
+        "source": "Trading Invoice",
+        "button": "Trading Invoice",
+    }]
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: response)
+        )
+    )
+    monkeypatch.setattr("utils.token_tracker.update_token_counts", lambda *_args, **_kwargs: None)
+
+    result = service.resolve_pdf_turn(
+        "what is the use of trading invoice button in that",
+        {
+            "last_pdf_query": "explain the Sales Return form",
+            "last_pdf_section": "SALES RETURN",
+        },
+    )
+
+    assert result["relation"] == "pdf_followup"
+    assert "Sales Return" in result["standalone_query"]
+
+
+def test_pdf_followup_preserves_exact_active_document_title(monkeypatch):
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"relation":"pdf_followup","standalone_query":"creating a delivery note"}'
+        )))]
+    )
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: response)
+        )
+    )
+    monkeypatch.setattr("utils.token_tracker.update_token_counts", lambda *_args, **_kwargs: None)
+
+    result = service.resolve_pdf_turn(
+        "give me steps to create this",
+        {
+            "last_pdf_query": "delivery note summary",
+            "last_pdf_section": "DELIVERY NOTE SUMMARY",
+        },
+    )
+
+    assert result == {
+        "relation": "pdf_followup",
+        "standalone_query": (
+            "creating a delivery note "
+            "(active documentation: DELIVERY NOTE SUMMARY)"
+        ),
+    }
+
+
+def test_scope_followup_query_does_not_duplicate_existing_exact_title():
+    query = "steps for DELIVERY NOTE SUMMARY"
+
+    assert _scope_followup_query(query, "DELIVERY NOTE SUMMARY") == query
+
+
+def test_resolved_workflow_target_replaces_stale_active_document():
+    relation, standalone = PDFRAGService._reconcile_pdf_turn_document(
+        "create target record from source request",
+        "pdf_followup",
+        "OLD DOCUMENT - create target record from source request",
+        "OLD DOCUMENT",
+        "TARGET RECORD",
+        [{"target": "TARGET RECORD", "source": "SOURCE REQUEST"}],
+    )
+
+    assert relation == "pdf_new"
+    assert standalone == "create target record from source request"
+
+
+def test_semantic_repetition_detector_is_content_agnostic():
+    class FakeEmbeddings:
+        def embed_documents(self, texts):
+            assert len(texts) == 3
+            return [
+                [1.0, 0.0, 0.0],
+                [0.99, 0.01, 0.0],
+                [0.0, 1.0, 0.0],
+            ]
+
+    answer = (
+        "This transaction form records returned customer goods and updates the related financial and stock records.\n\n"
+        "The purpose of this transaction form is to record goods returned by customers and update inventory and accounts.\n\n"
+        "The header contains customer, date, location, reference, remarks, and document number fields for traceability."
+    )
+
+    repeated = _semantic_repetition_pairs(answer, FakeEmbeddings(), threshold=0.9)
+
+    assert len(repeated) == 1
+    assert repeated[0][:2] == (0, 1)
+
+
+def test_resolver_preserves_multiple_answer_intents(monkeypatch):
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"intents": ["field_info", "navigate"], '
+            '"module": "INVOICE TRADING SUMMARY"}'
+        )))]
+    )
+    completions = SimpleNamespace(create=lambda **_kwargs: response)
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=completions)
+    )
+    monkeypatch.setattr("utils.token_tracker.update_token_counts", lambda *_args, **_kwargs: None)
+
+    intents, module = service.resolve_intent_and_module(
+        "what is invoice trading summary and give me its step by step guide",
+        ["INVOICE TRADING SUMMARY", "INVOICE SUMMARY - ALL"],
+    )
+
+    assert intents == ["field_info", "navigate"]
+    assert module == "INVOICE TRADING SUMMARY"
+
+
+def test_resolver_returns_query_derived_response_contract(monkeypatch):
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"intents":["field_info"],'
+            '"module":"CUSTOMER TRANSACTION REPORT",'
+            '"response_contract":{"aspects":["overview","fields"],'
+            '"detail_level":"brief","visual_support":"none"}}'
+        )))]
+    )
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: response)
+        )
+    )
+    monkeypatch.setattr("utils.token_tracker.update_token_counts", lambda *_args, **_kwargs: None)
+
+    intents, module, contract = service.resolve_documentation_request(
+        "give me details about the customer transaction report form",
+        ["CUSTOMER TRANSACTION REPORT"],
+    )
+
+    assert intents == ["field_info"]
+    assert module == "CUSTOMER TRANSACTION REPORT"
+    assert contract == {
+        "aspects": ["overview", "fields"],
+        "detail_level": "brief",
+        "visual_support": "none",
+    }
+
+
+def test_workflow_gate_skips_target_only_request():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    service = _service()
+    service._workflow_routes = [route]
+
+    candidates = service._workflow_candidates_for_request(
+        "explain the confirmed booking form",
+        [],
+        ["CONFIRMED BOOKING"],
+    )
+
+    assert candidates == []
+
+
+def test_workflow_gate_keeps_explicit_source_and_target_roles():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    service = _service()
+    service._workflow_routes = [route]
+
+    candidates = service._workflow_candidates_for_request(
+        "create confirmed booking from accepted proposal",
+        [],
+        ["CONFIRMED BOOKING", "ACCEPTED PROPOSAL"],
+    )
+
+    assert [candidate["route_id"] for candidate in candidates] == [route["route_id"]]
+
+
+def test_workflow_gate_preserves_semantically_retrieved_paraphrase():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    workflow_doc = _doc("CONFIRMED BOOKING", "booking", "guide")
+    workflow_doc.metadata["semantic_workflow"] = True
+    workflow_doc.metadata["workflow_routes"] = serialize_workflow_routes([route])
+    service = _service()
+    service._workflow_routes = [route]
+
+    candidates = service._workflow_candidates_for_request(
+        "turn the approved offer into the final reservation",
+        [(workflow_doc, 0.1)],
+        ["CONFIRMED BOOKING"],
+    )
+
+    assert [candidate["route_id"] for candidate in candidates] == [route["route_id"]]
+
+
+def test_combined_documentation_resolver_selects_workflow_in_one_call():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    calls = []
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"intents":["create"],"module":"CONFIRMED BOOKING",'
+            '"response_contract":{"aspects":["procedure"],'
+            '"detail_level":"brief","visual_support":"none"},'
+            '"workflow":{"is_workflow":true,"route_id":"' + route["route_id"] + '",'
+            '"confidence":0.96,"target_evidence":"confirmed booking",'
+            '"source_evidence":"accepted proposal"}}'
+        )))]
+    )
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return response
+
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+
+    intents, module, contract, selected, status = (
+        service._resolve_documentation_request_with_workflow(
+            "create confirmed booking from accepted proposal",
+            ["CONFIRMED BOOKING", "ACCEPTED PROPOSAL"],
+            [route],
+        )
+    )
+
+    assert len(calls) == 1
+    assert intents == ["create"]
+    assert module == "CONFIRMED BOOKING"
+    assert contract["aspects"] == ["procedure"]
+    assert selected["route_id"] == route["route_id"]
+    assert status == "matched"
+
+
+def test_precomputed_source_plan_reuses_module_intent_and_workflow_without_llm():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    service = _service_with_docs(
+        _doc("CONFIRMED BOOKING", "booking", "guide"),
+        _doc("ACCEPTED PROPOSAL", "proposal", "overview"),
+    )
+    service._module_title_inventory = None
+    service._workflow_routes = [route]
+    plan = {
+        "planned_query": "create confirmed booking from accepted proposal",
+        "intents": ["create"],
+        "module": "CONFIRMED BOOKING",
+        "response_contract": {
+            "aspects": ["procedure"],
+            "detail_level": "brief",
+            "visual_support": "none",
+        },
+        "workflow": {
+            "is_workflow": True,
+            "route_id": route["route_id"],
+            "confidence": 0.96,
+            "target_evidence": "confirmed booking",
+            "source_evidence": "accepted proposal",
+        },
+        "_candidate_modules": [
+            "CONFIRMED BOOKING",
+            "ACCEPTED PROPOSAL",
+        ],
+        "_candidate_workflow_ids": [route["route_id"]],
+    }
+
+    intents, module, contract, selected, status = (
+        service._resolve_precomputed_documentation_request(
+            "create confirmed booking from accepted proposal",
+            plan,
+        )
+    )
+
+    assert intents == ["create"]
+    assert module == "CONFIRMED BOOKING"
+    assert contract["aspects"] == ["procedure"]
+    assert selected["route_id"] == route["route_id"]
+    assert status == "matched"
+
+
+def test_precomputed_source_plan_is_rejected_after_query_rewrite():
+    service = _service_with_docs(
+        _doc("PRODUCT OFFER", "product offer", "overview"),
+    )
+    service._module_title_inventory = None
+    service._workflow_routes = []
+    plan = {
+        "planned_query": "explain product offer",
+        "intents": ["field_info"],
+        "module": "PRODUCT OFFER",
+        "response_contract": {"aspects": ["overview"]},
+        "_candidate_modules": ["PRODUCT OFFER"],
+        "_candidate_workflow_ids": [],
+    }
+
+    assert service._resolve_precomputed_documentation_request(
+        "explain product offer summary",
+        plan,
+    ) is None
+
+
+def test_module_candidates_include_catalog_title_missing_from_reranker():
+    inquiry = _doc("QUOTATION INQUIRY", "quotation inquiry", "overview")
+    creation = _doc("QUOTATION CREATION", "quotation", "guide")
+    service = _service_with_docs(inquiry, creation)
+    service._module_title_inventory = None
+
+    candidates = service._module_resolver_candidates(
+        "explain the quotation enquiry form and steps to create it",
+        [(creation, 0.2)],
+    )
+
+    assert "QUOTATION INQUIRY" in candidates
+    assert "QUOTATION CREATION" in candidates
+
+
+def test_selected_catalog_module_hydrates_only_its_own_evidence():
+    inquiry_overview = _doc("QUOTATION INQUIRY", "quotation inquiry", "overview")
+    inquiry_guide = _doc("QUOTATION INQUIRY", "quotation inquiry", "guide")
+    creation = _doc("QUOTATION CREATION", "quotation", "guide")
+    service = _service_with_docs(inquiry_overview, inquiry_guide, creation)
+
+    hydrated = service._hydrate_module_evidence("QUOTATION INQUIRY")
+
+    assert [doc for doc, _score in hydrated] == [inquiry_overview, inquiry_guide]
+
+
+def test_module_section_uses_parent_consensus_instead_of_first_chunk():
+    wrong = _doc("TARGET SUMMARY", "unrelated family", "summary")
+    wrong.metadata["parent_id"] = "wrong-parent"
+    correct_first = _doc("TARGET SUMMARY", "target", "summary")
+    correct_first.metadata["parent_id"] = "correct-parent-1"
+    correct_duplicate = _doc("TARGET SUMMARY", "target", "summary")
+    correct_duplicate.metadata["parent_id"] = "correct-parent-1"
+    correct_second = _doc("TARGET SUMMARY", "target", "guide")
+    correct_second.metadata["parent_id"] = "correct-parent-2"
+
+    section = _service()._section_for_module_title(
+        [
+            (wrong, 0.1),
+            (correct_first, 0.2),
+            (correct_duplicate, 0.3),
+            (correct_second, 0.4),
+        ],
+        "TARGET SUMMARY",
+    )
+
+    assert section == "target"
+
+
+def test_workflow_lock_rejects_a_route_when_resolved_subject_is_its_source():
+    service = _service_with_docs(
+        _doc("SOURCE REQUEST", "source request", "overview"),
+        _doc("TARGET RECORD", "target record", "guide"),
+    )
+    service._module_title_inventory = None
+    route = {
+        "target": "Target Record",
+        "target_section": "target record",
+        "source": "Source Request",
+        "button": "Source Request",
+    }
+
+    assert service._workflow_agrees_with_resolved_subject(
+        route,
+        "SOURCE REQUEST",
+    ) is False
+
+
+def test_workflow_lock_accepts_a_route_when_resolved_subject_is_its_target():
+    service = _service_with_docs(
+        _doc("SOURCE REQUEST", "source request", "overview"),
+        _doc("TARGET RECORD", "target record", "guide"),
+    )
+    service._module_title_inventory = None
+    route = {
+        "target": "Target Record",
+        "target_section": "target record",
+        "source": "Source Request",
+        "button": "Source Request",
+    }
+
+    assert service._workflow_agrees_with_resolved_subject(
+        route,
+        "TARGET RECORD",
+    ) is True
+
+
+def test_validated_workflow_target_owns_module_resolution(monkeypatch):
+    service = _service_with_docs(
+        _doc("SALES INVOICE", "sales invoice", "guide"),
+        _doc("QUOTATION CREATION", "quotation", "guide"),
+    )
+    service._module_title_inventory = None
+    captured_candidates = []
+
+    def fake_resolver(_query, candidates):
+        captured_candidates.extend(candidates)
+        return (
+            ["create", "navigate"],
+            "QUOTATION CREATION",
+            {
+                "aspects": ["procedure", "navigation"],
+                "detail_level": "standard",
+                "visual_support": "helpful",
+            },
+        )
+
+    monkeypatch.setattr(service, "resolve_documentation_request", fake_resolver)
+
+    intents, module, contract, agrees = service._resolve_workflow_documentation_request(
+        "how to create invoice from enquiry",
+        {
+            "workflow_type": "document_to_document",
+            "target": "Sales Invoice",
+            "source": "Enquiry",
+            "button": "Enquiry",
+        },
+        ["QUOTATION CREATION", "SALES INVOICE"],
+    )
+
+    assert captured_candidates == ["SALES INVOICE"]
+    assert intents == ["create", "navigate"]
+    assert module == "SALES INVOICE"
+    assert contract["aspects"] == ["procedure", "navigation"]
+    assert agrees is True
+
+
+def test_persisted_module_title_resolves_from_full_catalog_not_retrieved_top_k():
+    summary = _doc("DELIVERY NOTE SUMMARY", "delivery note", "summary")
+    form = _doc("DELIVERY NOTE", "delivery note", "guide")
+    service = _service_with_docs(form, summary)
+
+    assert service._canonical_module_title("delivery note summary") == "DELIVERY NOTE SUMMARY"
+    assert [
+        doc for doc, _score in service._hydrate_module_evidence("DELIVERY NOTE SUMMARY")
+    ] == [summary]
+
+
+def test_workflow_scope_rejects_sibling_module_but_accepts_title_suffix():
+    service = _service_with_docs(
+        _doc("DELIVERY NOTE", "delivery note", "guide"),
+        _doc("DELIVERY NOTE SUMMARY", "delivery note", "summary"),
+    )
+
+    assert service._workflow_targets_module(
+        {"target": "Delivery Note form"},
+        "DELIVERY NOTE",
+    )
+    assert not service._workflow_targets_module(
+        {"target": "Delivery Note"},
+        "DELIVERY NOTE SUMMARY",
+    )
+
+
+def test_workflow_prioritization_keeps_source_to_target_evidence_before_cap():
+    service = _service()
+    route = {
+        "target": "Sales Order",
+        "target_section": "sales order",
+        "source": "Quotation",
+        "button": "Quotation",
+        "action": "create sales order from quotation",
+        "aliases": [],
+    }
+    generic_docs = [
+        _doc("SALES ORDER", "sales order", "header")
+        for _ in range(10)
+    ]
+    workflow_doc = _doc("SALES ORDER", "sales order", "header")
+    workflow_doc.page_content = (
+        "Question: What Is The Use Of Quotation Button In Sales Order? "
+        "Use the Quotation button in Sales Order to load the quotation details."
+    )
+    workflow_doc.metadata["workflow_routes"] = serialize_workflow_routes([route])
+    workflow_doc.metadata["semantic_workflow"] = True
+
+    prioritized = service._prioritize_workflow_docs(
+        generic_docs + [workflow_doc],
+        route,
+        "how i can create sales order from the quotation",
+        limit=8,
+    )
+
+    assert workflow_doc in prioritized
+    assert len(prioritized) == 8
+
+
+def test_workflow_prioritization_uses_structured_metadata_for_any_source_target_pair():
+    service = _service()
+    route = {
+        "target": "Sales Invoice",
+        "target_section": "sales invoice",
+        "source": "Delivery Note",
+        "button": "Delivery Note",
+        "action": "create invoice from delivery note",
+        "aliases": [],
+    }
+    generic_docs = [
+        _doc("SALES INVOICE", "sales invoice", "header")
+        for _ in range(10)
+    ]
+    workflow_doc = _doc("SALES INVOICE", "sales invoice", "header")
+    workflow_doc.page_content = "Use the source document to populate the invoice."
+    workflow_doc.metadata["workflow_routes"] = serialize_workflow_routes([route])
+    workflow_doc.metadata["has_workflow"] = True
+
+    prioritized = service._prioritize_workflow_docs(
+        generic_docs + [workflow_doc],
+        route,
+        "how can i create sales invoice from delivery note",
+        limit=8,
+    )
+
+    assert workflow_doc in prioritized
+    assert len(prioritized) == 8
+
+
+def test_route_catalog_and_query_matching_use_structured_metadata():
+    route = {
+        "target": "Purchase Invoice",
+        "target_section": "purchase invoice",
+        "source": "Goods Receipt",
+        "button": "Goods Receipt",
+        "action": "create Purchase Invoice from Goods Receipt",
+    }
+    workflow_doc = _doc("PURCHASE INVOICE", "purchase invoice", "guide")
+    workflow_doc.metadata["workflow_routes"] = serialize_workflow_routes([route])
+    service = _service_with_docs(workflow_doc)
+    service._workflow_routes = []
+
+    service._refresh_workflow_routes()
+    workflow_doc.metadata["semantic_workflow"] = True
+    matched = service._detect_indexed_workflow_route(
+        "how can i create purchase invoice from goods receipt",
+        [(workflow_doc, 0.1)],
+    )
+
+    assert matched is not None
+    assert matched["target"] == "Purchase Invoice"
+    assert service._find_workflow_chunks(matched) == [workflow_doc]
+
+
+def test_retrieval_fallback_rejects_workflow_without_explicit_source():
+    route = {
+        "target": "Purchase Invoice",
+        "target_section": "purchase invoice",
+        "source": "Goods Receipt",
+        "button": "Goods Receipt",
+        "action": "create Purchase Invoice from Goods Receipt",
+    }
+    workflow_doc = _doc("PURCHASE INVOICE", "purchase invoice", "guide")
+    workflow_doc.metadata["workflow_routes"] = serialize_workflow_routes([route])
+    workflow_doc.metadata["semantic_workflow"] = True
+    service = _service_with_docs(workflow_doc)
+    service._workflow_routes = [route]
+
+    matched = service._detect_indexed_workflow_route(
+        "explain the steps for creating a purchase invoice",
+        [(workflow_doc, 0.1)],
+    )
+
+    assert matched is None
+
+
+def test_semantic_route_selector_uses_model_route_id_without_query_keywords():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"is_workflow": true, "route_id": "' + route["route_id"] + '", '
+            '"confidence": 0.96, "target_evidence": "final reservation", '
+            '"source_evidence": "approved offer"}'
+        )))]
+    )
+    service = _service()
+    service._workflow_routes = [route]
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: response)
+        )
+    )
+
+    matched = service._detect_indexed_workflow_route(
+        "turn the approved offer into the final reservation"
+    )
+
+    assert matched == route
+
+
+def test_semantic_route_selector_recovers_from_structured_output_error():
+    route = {
+        "target": "Confirmed Booking",
+        "target_section": "booking",
+        "source": "Accepted Proposal",
+        "button": "Import Proposal",
+        "action": "Populate Confirmed Booking using Accepted Proposal",
+    }
+    route["route_id"] = workflow_route_id(route)
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("json_validate_failed: failed to generate JSON")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=(
+                '{"is_workflow": true, "route_id": "' + route["route_id"] + '", '
+                '"confidence": 0.96, "target_evidence": "final reservation", '
+                '"source_evidence": "approved offer"}'
+            )))]
+        )
+
+    service = _service()
+    service._workflow_routes = [route]
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+
+    matched = service._detect_indexed_workflow_route(
+        "turn the approved offer into the final reservation"
+    )
+
+    assert matched == route
+    assert len(calls) == 2
+    assert "response_format" in calls[0]
+    assert "response_format" not in calls[1]
+
+
+def test_generic_create_request_rejects_unmentioned_source_workflow():
+    route = {
+        "target": "Target Document",
+        "target_section": "target document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "Populate Target Document from Source Document",
+    }
+    route["route_id"] = workflow_route_id(route)
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=(
+            '{"is_workflow": true, "route_id": "' + route["route_id"] + '", '
+            '"confidence": 0.96, "target_evidence": "target document", '
+            '"source_evidence": ""}'
+        )))]
+    )
+    service = _service()
+    service._workflow_routes = [route]
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **_kwargs: response)
+        )
+    )
+
+    matched = service._detect_indexed_workflow_route(
+        "explain the steps for creating the target document"
+    )
+
+    assert matched is None
+
+
+def test_pdf_fallback_wording_does_not_reference_administrator():
+    answer = _clean_pdf_answer(
+        "I don't have documentation on that specific topic. "
+        "Please contact your system administrator for assistance."
+    )
+
+    assert answer == PDF_NOT_FOUND_MESSAGE
+    assert "system administrator" not in answer.lower()
+
+
+def test_copy_workflow_route_emits_frontend_control_metadata():
+    route = {
+        "route_id": "route-1",
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Quotation Inquiry",
+        "button": "Quotation Inquiry",
+        "action": "copy from inquiry",
+        "steps": ["Click the Quotation Inquiry button", "The selected inquiry data is copied"],
+        "evidence": ["The selected inquiry data is copied and bound into the form"],
+    }
+
+    assert _workflow_ui_controls(route) == [{
+        "label": "Quotation Inquiry",
+        "icon": "copy",
+        "kind": "workflow_action",
+        "route_id": "route-1",
+        "placement_min_score": 0.58,
+        "placement_contexts": [
+            "Click the Quotation Inquiry button",
+        ],
+    }]
+
+
+def test_copy_control_can_come_from_answer_context_without_selected_route():
+    route = {
+        "route_id": "route-2",
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Quotation Inquiry",
+        "button": "Quotation Inquiry",
+        "action": "copy from inquiry",
+        "steps": [
+            "Click the Quotation Inquiry button in the Quotation Creation form",
+            "The selected inquiry data is copied and bound into the form",
+        ],
+        "evidence": ["The selected inquiry data is copied and bound into the form"],
+    }
+    doc = SimpleNamespace(
+        page_content="Workflow: create quotation from quotation inquiry",
+        metadata={
+            "type": "text",
+            "semantic_workflow": True,
+            "workflow_routes": serialize_workflow_routes([route]),
+        },
+    )
+
+    controls = _workflow_ui_controls_from_context(
+        None,
+        [doc],
+        "Click the Quotation Inquiry button in the Quotation Creation form.",
+    )
+
+    assert controls == [{
+        "label": "Quotation Inquiry",
+        "icon": "copy",
+        "kind": "workflow_action",
+        "route_id": "route-2",
+        "placement_min_score": 0.58,
+        "placement_contexts": [
+            "Click the Quotation Inquiry button in the Quotation Creation form.",
+        ],
+    }]
+
+
+def test_summary_reference_field_does_not_emit_workflow_control():
+    route = {
+        "route_id": "route-summary-reference",
+        "workflow_type": "document_to_document",
+        "target": "Proforma Invoice",
+        "source": "Quotation",
+        "button": "Quotation",
+        "action": "copy quotation details into proforma invoice",
+        "steps": ["Click the Quotation button in the Proforma Invoice form"],
+        "evidence": ["The selected quotation details populate the invoice"],
+    }
+    answer = (
+        "The Proforma Invoice Summary displays invoice number, date, customer name, "
+        "salesman, project name, quotation number, net total, and balance."
+    )
+
+    assert _workflow_ui_controls_from_context(route, [], answer) == []
+
+
+def test_documented_button_action_still_emits_workflow_control():
+    route = {
+        "route_id": "route-action-anchor",
+        "workflow_type": "document_to_document",
+        "target": "Proforma Invoice",
+        "source": "Quotation",
+        "button": "Quotation",
+        "action": "copy quotation details into proforma invoice",
+        "steps": ["Click the Quotation button in the Proforma Invoice form"],
+        "evidence": ["The selected quotation details populate the invoice"],
+    }
+
+    controls = _workflow_ui_controls_from_context(
+        route,
+        [],
+        "Open the form. Click the Quotation button in the Proforma Invoice form.",
+    )
+
+    assert [control["label"] for control in controls] == ["Quotation"]
+
+
+def test_generated_button_step_overrides_differently_worded_index_context():
+    route = {
+        "route_id": "route-answer-anchor",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "populate target from source",
+        "steps": ["Click Source Document to select an existing source record"],
+        "evidence": ["The selected source record populates the target"],
+    }
+    answer = (
+        "1. Open the Target Document form.\n"
+        "2. Click the Source Document button in the Target Document form.\n"
+        "3. Select the required record and continue."
+    )
+
+    controls = _workflow_ui_controls_from_context(route, [], answer)
+
+    assert controls[0]["placement_contexts"] == [
+        "Click the Source Document button in the Target Document form."
+    ]
+
+
+def test_duplicate_confirmation_control_does_not_emit_a_second_icon():
+    selector_route = {
+        "route_id": "route-source-selector",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "populate target from source",
+        "steps": ["Click Source Document to select an existing record"],
+        "evidence": ["The Source Document control opens the source list"],
+        "confidence": 0.92,
+    }
+    confirmation_route = {
+        "route_id": "route-source-selector",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Continue",
+        "action": "populate target from source",
+        "steps": ["Select the record", "Click Continue", "Review copied details"],
+        "evidence": ["Click Continue to load the selected details"],
+        "confidence": 0.96,
+    }
+    selector_doc = _doc("TARGET DOCUMENT", "target document", "guide")
+    selector_doc.metadata["workflow_routes"] = serialize_workflow_routes([selector_route])
+    confirmation_doc = _doc("TARGET DOCUMENT", "target document", "guide")
+    confirmation_doc.metadata["workflow_routes"] = serialize_workflow_routes([confirmation_route])
+
+    controls = _workflow_ui_controls_from_context(
+        None,
+        [confirmation_doc, selector_doc],
+        (
+            "Open Target Document. Click Source Document to select an existing record. "
+            "Select the required record and click Continue."
+        ),
+    )
+
+    assert [control["label"] for control in controls] == ["Source Document"]
+    assert controls[0]["placement_contexts"] == [
+        "Click Source Document to select an existing record"
+    ]
+
+
+def test_stale_confirmation_control_is_anchored_to_source_button_step():
+    route = {
+        "route_id": "route-stale-confirmation",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Continue",
+        "action": "populate target from source",
+        "steps": ["Select the source record", "Click Continue"],
+        "evidence": ["Continue loads the selected details"],
+    }
+    answer = (
+        "To create the target from the source:\n\n"
+        "1. Open Target Document.\n"
+        "2. Click the Source Document button.\n"
+        "3. Select the required source record.\n"
+        "4. Click Continue."
+    )
+
+    controls = _workflow_ui_controls_from_context(route, [], answer)
+
+    assert [control["label"] for control in controls] == ["Source Document"]
+    assert controls[0]["placement_contexts"] == [
+        "Click the Source Document button."
+    ]
+    assert "placement_labels" not in controls[0]
+
+
+def test_history_replaces_stale_confirmation_label_with_source_control():
+    route = {
+        "route_id": "route-history-confirmation",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Continue",
+        "action": "populate target from source",
+        "steps": ["Select the source record", "Click Continue"],
+        "evidence": ["Continue loads the selected details"],
+    }
+    answer = (
+        "1. Open Target Document.\n"
+        "2. Click the Source Document button.\n"
+        "3. Select the record.\n"
+        "4. Click Continue."
+    )
+    service = _service()
+    service._workflow_routes = [route]
+
+    controls = service.enrich_ui_controls(
+        [{
+            "route_id": "route-history-confirmation",
+            "label": "Continue",
+            "icon": "copy",
+            "placement_contexts": ["Click Continue"],
+        }],
+        answer,
+    )
+
+    assert [control["label"] for control in controls] == ["Source Document"]
+    assert controls[0]["placement_contexts"] == [
+        "Click the Source Document button."
+    ]
+
+
+def test_natural_button_action_wording_emits_workflow_control():
+    route = {
+        "route_id": "route-natural-action",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "copy details from the source document",
+        "steps": ["Click the Source Document button in the Target Document form"],
+        "evidence": ["The selected source details populate the target document"],
+    }
+    answer = (
+        "Alternatively, copy details from a source document by clicking the "
+        "Source Document button, selecting the required record, and continuing."
+    )
+
+    controls = _workflow_ui_controls_from_context(route, [], answer)
+
+    assert [control["label"] for control in controls] == ["Source Document"]
+
+
+def test_control_placement_context_comes_from_route_contract():
+    controls = _workflow_ui_controls({
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "populate the target from the selected source",
+        "steps": ["Open the target", "Select Source Document to load its details"],
+        "evidence": ["The source details are loaded into the target"],
+    })
+
+    assert controls[0]["placement_contexts"] == [
+        "Select Source Document to load its details",
+    ]
+
+
+def test_control_placement_prefers_action_step_over_later_source_mentions():
+    controls = _workflow_ui_controls({
+        "workflow_type": "document_to_document",
+        "target": "Proforma Invoice",
+        "source": "Quotation",
+        "button": "Quotation",
+        "action": "copy quotation details into proforma invoice",
+        "steps": [
+            "Open the Proforma Invoice form.",
+            "Click the Quotation button in the Proforma Invoice form.",
+            "The system displays the available quotation list.",
+            "Select the required quotation and continue.",
+        ],
+        "evidence": [
+            "Quotation opens the quotation list and copies the selected details.",
+        ],
+    })
+
+    assert controls[0]["placement_contexts"] == [
+        "Click the Quotation button in the Proforma Invoice form.",
+    ]
+
+
+def test_history_control_is_enriched_from_current_route_metadata():
+    route = {
+        "route_id": "route-history",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "populate target from source",
+        "steps": ["Click Source Document to select an existing record"],
+        "evidence": ["The selected source details populate the target"],
+    }
+    service = _service()
+    service._workflow_routes = [route]
+
+    controls = service.enrich_ui_controls(
+        [{"route_id": "route-history", "label": "Source Document", "icon": "copy"}],
+        "In Target Document, click Source Document to select an existing record.",
+    )
+
+    assert controls[0]["placement_contexts"] == [
+        "Click Source Document to select an existing record",
+    ]
+
+
+def test_history_control_replaces_stale_placement_contexts():
+    route = {
+        "route_id": "route-history-refresh",
+        "workflow_type": "document_to_document",
+        "target": "Target Document",
+        "source": "Source Document",
+        "button": "Source Document",
+        "action": "populate target from source",
+        "steps": ["Click Source Document to select an existing record"],
+        "evidence": ["The selected source details populate the target"],
+    }
+    service = _service()
+    service._workflow_routes = [route]
+
+    controls = service.enrich_ui_controls(
+        [{
+            "route_id": "route-history-refresh",
+            "label": "Source Document",
+            "icon": "copy",
+            "placement_contexts": ["The system displays the source list"],
+        }],
+        "In Target Document, click Source Document to select an existing record.",
+    )
+
+    assert controls[0]["placement_contexts"] == [
+        "Click Source Document to select an existing record",
+    ]
+
+
+def test_document_workflow_control_does_not_depend_on_copy_wording():
+    route = {
+        "route_id": "route-3",
+        "workflow_type": "document_to_document",
+        "target": "Delivery Note",
+        "source": "Sales Order",
+        "button": "Sales Order",
+        "action": "create delivery note from sales order",
+        "steps": ["Select the source record and continue"],
+        "evidence": ["Select the source record and continue"],
+    }
+
+    assert _workflow_ui_controls(route)[0]["label"] == "Sales Order"
+
+
+def test_validated_workflow_metadata_replaces_legacy_duplicate_contract():
+    legacy = {
+        "route_id": "route-purchase-receiving",
+        "target": "Quotation Creation",
+        "source": "Purchase Receiving",
+        "button": "Copy Purchase Receiving",
+    }
+    validated = {
+        "route_id": "route-purchase-receiving",
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Purchase Receiving",
+        "button": "Purchase Receiving",
+        "action": "import item details into quotation",
+        "steps": ["Click the Purchase Receiving button"],
+        "evidence": ["The received item details are imported into the quotation"],
+        "confidence": 0.95,
+    }
+
+    merged = _merge_workflow_route(legacy, validated)
+
+    assert merged["workflow_type"] == "document_to_document"
+    assert merged["button"] == "Purchase Receiving"
+    assert _workflow_ui_controls(merged)[0]["label"] == "Purchase Receiving"
+
+
+def test_more_complete_validated_route_wins_duplicate_resolution():
+    summary_route = {
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Purchase Receiving",
+        "button": "Copy Purchase Receiving",
+        "steps": ["Open the form", "Select the source", "Import details"],
+        "evidence": ["Import details from purchase receiving"],
+        "confidence": 0.95,
+    }
+    detailed_route = {
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Purchase Receiving",
+        "button": "Purchase Receiving",
+        "steps": [
+            "Open the form", "Click Purchase Receiving", "Select the record",
+            "Continue", "Verify copied details", "Save the quotation",
+        ],
+        "evidence": ["The received item details are imported into the quotation"],
+        "confidence": 0.95,
+    }
+
+    merged = _merge_workflow_route(summary_route, detailed_route)
+
+    assert merged["button"] == "Purchase Receiving"
+
+
+def test_control_includes_canonical_source_as_dynamic_placement_label():
+    controls = _workflow_ui_controls({
+        "route_id": "route-source-label",
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Purchase Receiving",
+        "button": "Copy Purchase Receiving",
+    })
+
+    assert controls[0]["label"] == "Copy Purchase Receiving"
+    assert controls[0]["placement_labels"] == ["Purchase Receiving"]
+
+
+def test_validated_workflow_controls_cover_documented_source_target_routes():
+    routes = [
+        ("Quotation Creation", "Purchase Receiving", "Purchase Receiving"),
+        ("Sales Order", "Quotation", "Quotation"),
+        ("Sales Invoice", "Quotation", "Quotation"),
+        ("Sales Invoice", "Enquiry", "Enquiry"),
+        ("Sales Return", "Trading Invoice", "Trading Invoice"),
+    ]
+
+    for target, source, button in routes:
+        controls = _workflow_ui_controls({
+            "workflow_type": "document_to_document",
+            "target": target,
+            "source": source,
+            "button": button,
+        })
+        assert controls[0]["label"] == button
+
+
+def test_image_module_validation_uses_visible_screen_text():
+    correct = SimpleNamespace(metadata={"image_ocr": "Delivery Note Entry Sales Order"})
+    wrong = SimpleNamespace(metadata={"image_ocr": "Customer Address Add Group"})
+
+    assert _image_matches_module(correct, "Delivery Note") is True
+    assert _image_matches_module(wrong, "Delivery Note") is False
+
+
+def test_image_module_metadata_cannot_be_overridden_by_fuzzy_visible_text():
+    wrong_parent = SimpleNamespace(metadata={
+        "module_title": "INVOICE SUMMARY - ALL",
+        "image_ocr": "Quotation Number Inquiry Summary Invoice Summary",
+    })
+
+    assert _image_matches_module(wrong_parent, "QUOTATION INQUIRY SUMMARY") is False
+
+
+def test_image_docs_are_deduplicated_by_content_hash():
+    first = SimpleNamespace(metadata={"image_hash": "same", "image_path": "one.png"})
+    duplicate = SimpleNamespace(metadata={"image_hash": "same", "image_path": "two.png"})
+    other = SimpleNamespace(metadata={"image_hash": "other", "image_path": "three.png"})
+
+    assert _deduplicate_image_docs([first, duplicate, other]) == [first, other]
+
+
+def test_legacy_history_controls_are_reconstructed_from_route_catalog():
+    service = _service()
+    service._workflow_routes = [{
+        "route_id": "route-legacy",
+        "workflow_type": "document_to_document",
+        "target": "Sales Order",
+        "source": "Quotation",
+        "button": "Quotation",
+        "steps": ["Click the Quotation button in the Sales Order form"],
+    }]
+
+    controls = service.ui_controls_for_answer(
+        "Open the Sales Order form. Click the Quotation button."
+    )
+
+    assert controls == [{
+        "label": "Quotation",
+        "icon": "copy",
+        "kind": "workflow_action",
+        "route_id": "route-legacy",
+        "placement_min_score": 0.58,
+        "placement_contexts": [
+            "Open the Sales Order form. Click the Quotation button.",
+        ],
+    }]
+
+
+def test_legacy_history_control_can_match_canonical_source_label():
+    service = _service()
+    service._workflow_routes = [{
+        "route_id": "route-history-source",
+        "workflow_type": "document_to_document",
+        "target": "Quotation Creation",
+        "source": "Purchase Receiving",
+        "button": "Copy Purchase Receiving",
+        "steps": ["Click the Purchase Receiving button in Quotation Creation"],
+    }]
+
+    controls = service.ui_controls_for_answer(
+        "Open Quotation Creation. Click the Purchase Receiving button."
+    )
+
+    assert controls[0]["placement_labels"] == ["Purchase Receiving"]

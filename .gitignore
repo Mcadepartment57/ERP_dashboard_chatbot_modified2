@@ -1,0 +1,50 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Python environments and caches
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime and generated application data
+logs/
+downloads/
+tmp/
+memory_storage/
+pdf_storage/
+models/
+*.log
+*.pid
+
+# Generated metadata snapshots
+metadata.json
+metadata_snapshot.json
+
+# Local IDE/Codex state
+.agents/
+.codex/
+.vscode/
+.idea/
+
+# Source-document binaries and Office lock files
+*.pdf
+*.docx
+~$*
+
+# Local backups and serialized artifacts
+*.backup
+*.backup-*
+*.pkl
+*.joblib
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
