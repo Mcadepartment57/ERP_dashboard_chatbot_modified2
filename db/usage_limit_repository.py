@@ -137,8 +137,11 @@ def add_usage(
     actor_user_id: str = '',
 ) -> dict:
     """
-    Increment usage by `tokens`. Returns updated {remaining}.
-    No-op if no row exists for this user. Fails silently on DB error.
+    Increment usage by `tokens`.
+
+    ``recorded`` explicitly tells callers whether the UPDATE committed. This
+    lets request-level reconciliation retry transient failures instead of
+    treating an unsuccessful write as charged usage.
     """
     try:
         columns = _usage_limit_columns()
@@ -173,15 +176,36 @@ def add_usage(
                 "usage_limit: no quota row matched company=%r quota_user=%r actor_user=%r",
                 company_id, user_id, actor_user_id,
             )
-            return {"remaining": None}
+            return {"remaining": None, "blocked": False, "recorded": False}
 
         limit_value, usage = row[0], row[1]
 
         if limit_value is None:
-            return {"remaining": None, "blocked": False}
+            result = {
+                "remaining": None,
+                "blocked": False,
+                "recorded": True,
+            }
+            log_json(
+                "quota_usage_added",
+                company_id=company_id,
+                quota_user_id=user_id,
+                actor_user_id=actor_user_id,
+                provider=provider,
+                model=model,
+                request_id=request_id,
+                tokens=tokens,
+                remaining=None,
+                blocked=False,
+            )
+            return result
 
         remaining = limit_value - usage
-        result = {"remaining": max(0, remaining), "blocked": remaining < 0}
+        result = {
+            "remaining": max(0, remaining),
+            "blocked": remaining < 0,
+            "recorded": True,
+        }
         log_json(
             "quota_usage_added",
             company_id=company_id,
@@ -199,8 +223,18 @@ def add_usage(
     except Exception as e:
         log.error("usage_limit: add_usage failed (company=%s user=%s tokens=%d): %s", company_id, user_id, tokens, e)
         if QUOTA_FAIL_CLOSED:
-            return {"remaining": 0, "blocked": True, "reason": "quota_charge_failed"}
-        return {"remaining": None, "blocked": False}
+            return {
+                "remaining": 0,
+                "blocked": True,
+                "recorded": False,
+                "reason": "quota_charge_failed",
+            }
+        return {
+            "remaining": None,
+            "blocked": False,
+            "recorded": False,
+            "reason": "quota_charge_failed",
+        }
 
 
 def reset_all_usage() -> int:

@@ -1,8 +1,10 @@
 from types import SimpleNamespace
 
 from index_pdf import (
+    _section_owned_by_module,
     _select_workflow_candidates,
     _workflow_analysis_windows,
+    build_ui_element_documents,
     split_page_by_module_markers,
     validate_module_boundaries,
 )
@@ -32,6 +34,17 @@ def _doc(text):
     return SimpleNamespace(
         page_content=text,
         metadata={"module_title": "Target Document", "section": "target"},
+    )
+
+
+def test_module_marker_repairs_unrelated_inherited_section():
+    assert _section_owned_by_module("sales return", "TAX") == "tax"
+
+
+def test_module_marker_preserves_related_family_section():
+    assert (
+        _section_owned_by_module("quotation", "QUOTATION CREATION")
+        == "quotation"
     )
 
 
@@ -69,6 +82,40 @@ def test_markdown_headings_isolate_multiple_workflows_in_one_document():
     assert "Source A" in windows[0][3]
     assert "Source B" not in windows[0][3]
     assert "Source B" in windows[1][3]
+
+
+def test_indexer_creates_module_scoped_ui_element_children():
+    source = SimpleNamespace(
+        page_content=(
+            "- **Job Type:** Classifies the work for the quotation.\n"
+            "- **Site Location:** Records the selected site's location."
+        ),
+        metadata={
+            "source": "manual.pdf",
+            "type": "text",
+            "page": 12,
+            "pages": [12],
+            "module_title": "QUOTATION CREATION",
+            "section": "quotation",
+            "subsection": "quotation - header",
+            "topic": "header",
+            "parent_id": "quotation-parent",
+            "chunk_id": "quotation-parent:0",
+        },
+    )
+
+    children = build_ui_element_documents([source])
+
+    assert [child.metadata["entity_name"] for child in children] == [
+        "Job Type",
+        "Site Location",
+    ]
+    assert all(
+        child.metadata["module_title"] == "QUOTATION CREATION"
+        and child.metadata["knowledge_unit"] == "ui_element"
+        and child.metadata["source_parent_id"] == "quotation-parent"
+        for child in children
+    )
 
 
 def test_module_marker_splits_previous_page_tail_from_new_module():

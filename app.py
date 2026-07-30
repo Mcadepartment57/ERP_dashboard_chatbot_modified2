@@ -778,6 +778,11 @@ async def chat(request: Request, body: ChatRequest):
             "QUOTA: company_id=%r quota_user=%r actor_user=%r remaining=%s",
             _company_id, _quota_user_id, _actor_user_id, _quota.get("remaining"),
         )
+        if not _company_id:
+            log.error(
+                "QUOTA: tblusage_limit accounting is unavailable because "
+                "the company code could not be resolved"
+            )
 
         if not _quota["allowed"]:
             log.info("QUOTA BLOCKED: company=%s quota_user=%s actor_user=%s", _company_id, _quota_user_id, _actor_user_id)
@@ -789,50 +794,77 @@ async def chat(request: Request, body: ChatRequest):
 
         # -- Charge tokens (defined early so all code paths can use it) --
         _charged_tokens = 0
+        _quota_charge_lock = threading.Lock()
 
         def _charge_tokens():
             nonlocal _quota, _charged_tokens
-            _tokens_used = get_query_token_data().get("total_tokens", 0)
-            _tokens_to_charge = max(0, _tokens_used - _charged_tokens)
-            if _tokens_to_charge > 0 and _company_id:
+            with _quota_charge_lock:
+                _tokens_used = get_query_token_data().get("total_tokens", 0)
+                _tokens_to_charge = max(0, _tokens_used - _charged_tokens)
+                if _tokens_to_charge > 0 and _company_id:
+                    _quota = usage_limit_repository.add_usage(
+                        user_id=_quota_user_id,
+                        tokens=_tokens_to_charge,
+                        company_id=_company_id,
+                        provider=config.LLM_PROVIDER,
+                        model=config.LLM_MODEL,
+                        request_id=trace_id,
+                        actor_user_id=_actor_user_id,
+                    )
+                    if _quota.get("recorded"):
+                        _charged_tokens += _tokens_to_charge
+                    else:
+                        log.warning(
+                            "QUOTA: final reconciliation did not persist "
+                            "%d tokens (company=%r quota_user=%r)",
+                            _tokens_to_charge,
+                            _company_id,
+                            _quota_user_id,
+                        )
+                    log.info(
+                        "QUOTA: charge attempt tokens=%d query_total=%d "
+                        "recorded=%s remaining=%s blocked=%s",
+                        _tokens_to_charge,
+                        _tokens_used,
+                        _quota.get("recorded"),
+                        _quota.get("remaining"),
+                        _quota.get("blocked"),
+                    )
+
+        def _charge_llm_call_tokens(new_tokens: int, query_total: int, caller: str):
+            nonlocal _quota, _charged_tokens
+            if new_tokens <= 0 or not _company_id:
+                return
+            with _quota_charge_lock:
                 _quota = usage_limit_repository.add_usage(
                     user_id=_quota_user_id,
-                    tokens=_tokens_to_charge,
+                    tokens=new_tokens,
                     company_id=_company_id,
                     provider=config.LLM_PROVIDER,
                     model=config.LLM_MODEL,
                     request_id=trace_id,
                     actor_user_id=_actor_user_id,
                 )
-                _charged_tokens += _tokens_to_charge
+                if _quota.get("recorded"):
+                    _charged_tokens += new_tokens
+                else:
+                    log.warning(
+                        "QUOTA: LLM call %s consumed %d tokens but the "
+                        "usage row was not updated; final reconciliation "
+                        "will retry",
+                        caller,
+                        new_tokens,
+                    )
                 log.info(
-                    "QUOTA: charged %d new tokens (query total=%d) -> remaining=%s blocked=%s",
-                    _tokens_to_charge, _tokens_used,
-                    _quota.get("remaining"), _quota.get("blocked"),
+                    "QUOTA: LLM call %s tokens=%d query_total=%d "
+                    "recorded=%s remaining=%s blocked=%s",
+                    caller,
+                    new_tokens,
+                    query_total,
+                    _quota.get("recorded"),
+                    _quota.get("remaining"),
+                    _quota.get("blocked"),
                 )
-
-        def _charge_llm_call_tokens(new_tokens: int, query_total: int, caller: str):
-            nonlocal _quota, _charged_tokens
-            if new_tokens <= 0 or not _company_id:
-                return
-            _quota = usage_limit_repository.add_usage(
-                user_id=_quota_user_id,
-                tokens=new_tokens,
-                company_id=_company_id,
-                provider=config.LLM_PROVIDER,
-                model=config.LLM_MODEL,
-                request_id=trace_id,
-                actor_user_id=_actor_user_id,
-            )
-            _charged_tokens += new_tokens
-            log.info(
-                "QUOTA: charged LLM call %s tokens=%d (query total=%d) -> remaining=%s blocked=%s",
-                caller,
-                new_tokens,
-                query_total,
-                _quota.get("remaining"),
-                _quota.get("blocked"),
-            )
 
         set_query_charge_callback(_charge_llm_call_tokens)
 
@@ -1658,8 +1690,14 @@ async def chat(request: Request, body: ChatRequest):
                     {key: round(float(value), 3) for key, value in _route_scores.items()},
                 )
                 _route_needs_resolution = _route_policy.needs_adjudication
+                _active_pdf_plan_needed = bool(
+                    _source_route == "pdf_query"
+                    and session.last_intent == "PDF_QUERY"
+                    and pdf_rag_service.is_available
+                    and not _pdf_request_plan
+                )
                 if (
-                    _route_needs_resolution
+                    (_route_needs_resolution or _active_pdf_plan_needed)
                     and getattr(config, "ROUTER_LLM_ADJUDICATION_ENABLED", True)
                 ):
                     try:
@@ -1669,10 +1707,18 @@ async def chat(request: Request, body: ChatRequest):
                             else None
                         )
                         _route_planning_evidence = (
-                            pdf_rag_service.source_route_planning_evidence(query)
+                            pdf_rag_service.source_route_planning_evidence(
+                                query,
+                                active_module_title=(
+                                    session.last_pdf_section
+                                    if session.last_intent == "PDF_QUERY"
+                                    else None
+                                ),
+                            )
                             if pdf_rag_service.is_available
                             else {
                                 "module_candidates": [],
+                                "grounded_module": None,
                                 "workflow_candidates": [],
                             }
                         )
@@ -1694,6 +1740,9 @@ async def chat(request: Request, body: ChatRequest):
                             documentation_candidates=_route_planning_evidence.get(
                                 "module_candidates", []
                             ),
+                            grounded_documentation_module=(
+                                _route_planning_evidence.get("grounded_module")
+                            ),
                             workflow_candidates=_route_planning_evidence.get(
                                 "workflow_candidates", []
                             ),
@@ -1705,11 +1754,14 @@ async def chat(request: Request, body: ChatRequest):
                         )
                         log.info(
                             "GLOBAL SOURCE ADJUDICATOR: status=%s route=%s "
-                            "confidence=%.3f basis=%s reason=%s",
+                            "confidence=%.3f basis=%s interaction=%s "
+                            "grounded_module=%s reason=%s",
                             _route_judgment.status,
                             _route_judgment.route,
                             _route_judgment.confidence,
                             _route_judgment.basis,
+                            _route_judgment.requested_interaction,
+                            _route_planning_evidence.get("grounded_module"),
                             _route_judgment.reason,
                         )
                         log_json(
@@ -1725,6 +1777,12 @@ async def chat(request: Request, body: ChatRequest):
                             selected_route=_route_judgment.route,
                             llm_confidence=round(_route_judgment.confidence, 4),
                             basis=_route_judgment.basis,
+                            requested_interaction=(
+                                _route_judgment.requested_interaction
+                            ),
+                            grounded_documentation_module=(
+                                _route_planning_evidence.get("grounded_module")
+                            ),
                         )
                         if _route_judgment.resolved:
                             _source_route = _route_judgment.route
@@ -1785,11 +1843,23 @@ async def chat(request: Request, body: ChatRequest):
         # -- Step 4c: Context-aware PDF turn resolution (BEFORE routers) --
         if session.last_intent == "PDF_QUERY" and pdf_rag_service.is_available:
             _step4c_session_ctx = session_manager.get_context(conversation_id) if has_context else None
-            _pdf_turn = await asyncio.to_thread(
-                pdf_rag_service.resolve_pdf_turn,
+            _pdf_turn = pdf_rag_service.resolve_precomputed_pdf_turn(
                 query,
-                _step4c_session_ctx,
+                _pdf_request_plan,
+                session.last_pdf_section,
             )
+            if _pdf_turn:
+                log.info(
+                    "PDF TURN: reused source plan relation=%s module=%r",
+                    _pdf_turn.get("relation"),
+                    _pdf_turn.get("force_section"),
+                )
+            else:
+                _pdf_turn = await asyncio.to_thread(
+                    pdf_rag_service.resolve_pdf_turn,
+                    query,
+                    _step4c_session_ctx,
+                )
             _pdf_relation = _pdf_turn.get("relation", "unknown")
             _pdf_standalone = _pdf_turn.get("standalone_query") or query
 
@@ -1820,7 +1890,14 @@ async def chat(request: Request, body: ChatRequest):
             if _pdf_relation in ("pdf_followup", "pdf_new"):
                 _is_pdf_continuation = _pdf_relation == "pdf_followup"
                 rewritten = _pdf_standalone
-                force_section = session.last_pdf_section if _is_pdf_continuation else None
+                force_section = (
+                    _pdf_turn.get("force_section")
+                    or (
+                        session.last_pdf_section
+                        if _is_pdf_continuation
+                        else None
+                    )
+                )
                 topic_hint_override = session.last_pdf_topic if _is_pdf_continuation else None
                 pdf_history = (session.pdf_chat_history or []) if _is_pdf_continuation else []
                 pdf_memory = (session.pdf_conversation_memory or {}) if _is_pdf_continuation else {}
@@ -1903,6 +1980,7 @@ async def chat(request: Request, body: ChatRequest):
             # discard the old checkpoint and run a fresh invocation.
             _pending_agent_clar = getattr(session, "pending_agent_clarification", False)
             _should_resume_graph = False
+            _validated_pdf_module_reply = None
             if _pending_agent_clar:
                 _agent_clar_original = (
                     _pending_agent_clar.get("original_query", "")
@@ -1926,7 +2004,56 @@ async def chat(request: Request, body: ChatRequest):
                 _is_cross_col_keyword = (
                     _clar_field == "cross_column" and _query_norm in _CROSS_COL_KEYWORDS
                 )
-                if _is_cross_col_keyword:
+                _is_pdf_module_reply = _clar_field == "pdf_module"
+                if _is_pdf_module_reply:
+                    _validated_pdf_module_reply = (
+                        pdf_rag_service.resolve_explicit_module_title(query)
+                        if pdf_rag_service.is_available
+                        else None
+                    )
+                    if not _validated_pdf_module_reply:
+                        _clarification_question = _stored_cp.get(
+                            "question",
+                            "Which form or module are you referring to?",
+                        )
+                        log.info(
+                            "PDF MODULE CLARIFICATION: reply=%r did not "
+                            "resolve to one indexed module; asking again",
+                            query[:100],
+                        )
+                        _save_and_respond(session, _clarification_question)
+                        _db_update_bot(
+                            user_msg_id,
+                            _clarification_question,
+                        )
+                        _save_log(
+                            db_conv_id,
+                            user_msg_id,
+                            intent=Intent.UNKNOWN,
+                            session=session,
+                        )
+                        _log_query_summary()
+                        _charge_tokens()
+                        return _with_quota({
+                            "type": "clarification",
+                            "response": _clarification_question,
+                            "options": [],
+                            "field": "pdf_module",
+                            "allow_free_text": True,
+                            "input_locked": False,
+                            "disable_input_until_choice": False,
+                            "selection_required": False,
+                            "choice_input_mode": "free_text",
+                            "conversation_id": db_conv_id,
+                            "message_id": user_msg_id,
+                        })
+                    log.info(
+                        "PDF MODULE CLARIFICATION: reply resolved to %r",
+                        _validated_pdf_module_reply,
+                    )
+                    session.pending_agent_clarification = False
+                    _should_resume_graph = True
+                elif _is_cross_col_keyword:
                     log.info("AGENT CLARIFICATION: '%s' fast-path cross-column keyword → SELECTION", query)
                     session.pending_agent_clarification = False
                     _should_resume_graph = True
@@ -1986,6 +2113,7 @@ async def chat(request: Request, body: ChatRequest):
                     _original_q = _pending_agent_clar.get("original_query") or query
                     _resolved_from_clar = {}
                     _preprocessed_q = _original_q  # default: re-run with original query
+                    _pdf_module_clarification = False
                     try:
                         from agents.schema_entity import _apply_clarification_choice
                         from pipeline.clarification import (
@@ -2013,6 +2141,24 @@ async def chat(request: Request, body: ChatRequest):
                         _resolved_from_clar = _apply_clarification_choice(
                             query, {}, _cr_obj, entity_extractor=_ee,
                         )
+                        if _stored_cp.get("field") == "pdf_module":
+                            _selected_pdf_module = str(
+                                _validated_pdf_module_reply
+                                or _resolved_from_clar.get("pdf_module")
+                                or ""
+                            ).strip()
+                            if _selected_pdf_module:
+                                _preprocessed_q = (
+                                    f"{_original_q} in the "
+                                    f"{_selected_pdf_module} form"
+                                )
+                                _resolved_from_clar = {}
+                                _pdf_module_clarification = True
+                                log.info(
+                                    "PDF MODULE CLARIFICATION: scoped original "
+                                    "request to module=%r",
+                                    _selected_pdf_module,
+                                )
                         # For cross_column resumes, stash a collision marker so the
                         # presenter can produce a "no rows + alternatives" message
                         # if the chosen column returns 0 rows.
@@ -2065,6 +2211,19 @@ async def chat(request: Request, body: ChatRequest):
                         company_country=session.entity_slots.get("company_country", ""),
                         pdf_chat_history=getattr(session, "pdf_chat_history", []) or [],
                         pdf_conversation_memory=getattr(session, "pdf_conversation_memory", {}) or {},
+                        source_route_override=(
+                            "pdf_query"
+                            if _pdf_module_clarification
+                            else None
+                        ),
+                        source_route_confidence=(
+                            1.0 if _pdf_module_clarification else 0.0
+                        ),
+                        source_route_authority=(
+                            "user_clarification"
+                            if _pdf_module_clarification
+                            else None
+                        ),
                     )
                     try:
                         _result_state = await agent_graph.ainvoke(
@@ -2335,14 +2494,26 @@ async def chat(request: Request, body: ChatRequest):
                 _save_log(db_conv_id, user_msg_id, intent=Intent.UNKNOWN, session=session)
                 _log_query_summary()
                 _charge_tokens()
-                return _with_quota({
+                _clarification_response = {
                     "type": "clarification",
                     "response": _q,
                     "options": _cp.get("options", []),
                     "field": _cp.get("field", "entity"),
                     "conversation_id": db_conv_id,
                     "message_id": user_msg_id,
-                })
+                }
+                for _clarification_key in (
+                    "allow_free_text",
+                    "input_locked",
+                    "disable_input_until_choice",
+                    "selection_required",
+                    "choice_input_mode",
+                ):
+                    if _clarification_key in _cp:
+                        _clarification_response[_clarification_key] = _cp[
+                            _clarification_key
+                        ]
+                return _with_quota(_clarification_response)
 
             # ── Update session state ──
             session.last_intent = _ag_intent_str

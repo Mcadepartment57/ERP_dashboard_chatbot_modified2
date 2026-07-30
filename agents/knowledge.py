@@ -80,8 +80,22 @@ def make_knowledge_node(deps: "AgentDependencies"):
             clarif_payload = {
                 "question": result.get("response", "Could you be more specific?"),
                 "options": result.get("options", []),
-                "field": "pdf_topic",
+                "field": result.get("field", "pdf_topic"),
                 "original_query": query,
+                "allow_free_text": result.get("allow_free_text", False),
+                "input_locked": result.get("input_locked", False),
+                "disable_input_until_choice": result.get(
+                    "disable_input_until_choice",
+                    False,
+                ),
+                "selection_required": result.get(
+                    "selection_required",
+                    False,
+                ),
+                "choice_input_mode": result.get(
+                    "choice_input_mode",
+                    "free_text",
+                ),
             }
             log.info("[Knowledge] PDF RAG returned clarification")
             return {

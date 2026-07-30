@@ -79,6 +79,18 @@ def _env_str(name: str, default: str = "") -> str:
     return (os.getenv(name, default) or "").strip()
 
 
+def _env_float(name: str, default: float) -> float:
+    """Read a finite float without making a malformed deployment value fatal."""
+    raw_value = _env_str(name)
+    if not raw_value:
+        return default
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        return default
+    return value if value == value and value not in (float("inf"), float("-inf")) else default
+
+
 LLM_PROVIDER = _env_str("LLM_PROVIDER", "groq").lower()
 
 GROQ_API_KEY = _env_str("GROQ_API_KEY", "")
@@ -241,7 +253,7 @@ ROUTER_LLM_ADJUDICATION_MIN_CONFIDENCE = float(os.getenv(
     "ROUTER_LLM_ADJUDICATION_MIN_CONFIDENCE", "0.80"
 ))
 ROUTER_LLM_ADJUDICATION_MAX_TOKENS = int(os.getenv(
-    "ROUTER_LLM_ADJUDICATION_MAX_TOKENS", "320"
+    "ROUTER_LLM_ADJUDICATION_MAX_TOKENS", "420"
 ))
 
 # ====================== SCHEMA VECTOR SEARCH (PR 3) ======================
@@ -313,7 +325,10 @@ MAX_CONTEXT_TOKENS_DEFAULT = 2500
 MAX_CONTEXT_TOKENS_SIMPLE = 800
 MAX_CONTEXT_TOKENS_COMPARISON = 2500
 MAX_CONTEXT_DOCS = 5
-PDF_LLM_TEMPERATURE = 0.3
+PDF_LLM_TEMPERATURE = max(
+    0.0,
+    min(2.0, _env_float("PDF_LLM_TEMPERATURE", 0.0)),
+)
 PDF_MODULE_RESOLVER_MAX_TOKENS = 128     # Includes intent, module, and visual response-contract JSON
 
 # Bounded multi-turn PDF memory. Recent exchanges stay verbatim while older

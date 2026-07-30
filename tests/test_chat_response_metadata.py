@@ -7,6 +7,8 @@ def test_response_metadata_round_trip_preserves_pdf_render_contract():
     actions = [{
         "type": "erp_screen",
         "screen_name": "SALES ORDER",
+        "menu_name": "Sales / Rental Order",
+        "screen_aliases": ["Sales / Rental Order"],
         "open_in": "new_tab",
     }]
 

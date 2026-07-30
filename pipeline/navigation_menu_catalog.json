@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "mappings": [
+    {
+      "document_module": "CUSTOMER MASTER",
+      "menu_name": "Customer"
+    },
+    {
+      "document_module": "PRODUCT MASTER",
+      "menu_name": "Product Master"
+    },
+    {
+      "document_module": "RECEIPT",
+      "menu_name": "Receipts"
+    },
+    {
+      "document_module": "WAREHOUSE LOCATION",
+      "menu_name": "Warehouse/Location Master"
+    },
+    {
+      "document_module": "PRODUCT CATEGORY",
+      "menu_name": "Product Category"
+    },
+    {
+      "document_module": "PRODUCT STOCK TYPE",
+      "menu_name": "Product Stock Types"
+    },
+    {
+      "document_module": "UNIT OF MEASURE",
+      "menu_name": "Units Of Measure"
+    },
+    {
+      "document_module": "PRODUCT TYPE",
+      "menu_name": "Product Types"
+    },
+    {
+      "document_module": "PROFORMA INVOICE",
+      "menu_name": "Proforma Invoice"
+    },
+    {
+      "document_module": "RECEIVABLE INVOICE",
+      "menu_name": "Receivable Invoice"
+    },
+    {
+      "document_module": "CUSTOMER ACCOUNTING INVOICE",
+      "menu_name": "Customer Accounting Invoice"
+    },
+    {
+      "document_module": "CUSTOMER LEDGER",
+      "menu_name": "Customer Ledger"
+    },
+    {
+      "document_module": "QUOTATION STATUS SUMMARY",
+      "menu_name": "Quotation-Summary"
+    },
+    {
+      "document_module": "HSN/SAC REPORT",
+      "menu_name": "HSN Report"
+    },
+    {
+      "document_module": "CUSTOMER ACCOUNTING INVOICE SUMMARY",
+      "menu_name": "Customer Account Invoice Summary"
+    },
+    {
+      "document_module": "CUSTOMER SALES REPORT",
+      "menu_name": "Customer Sales Report"
+    },
+    {
+      "document_module": "CUSTOMER TRANSACTION REPORT",
+      "menu_name": "Customer Transaction Report"
+    },
+    {
+      "document_module": "CUSTOMER ORDER SUMMARY",
+      "menu_name": "Sales / Rental Order-Inquiry"
+    },
+    {
+      "document_module": "DELIVERY NOTE SUMMARY",
+      "menu_name": "Delivery Note-Inquiry"
+    },
+    {
+      "document_module": "INVOICE TRADING SUMMARY",
+      "menu_name": "Invoice(Sales)-Inquiry"
+    },
+    {
+      "document_module": "RECEIVABLE INVOICE SUMMARY",
+      "menu_name": "Receivable Invoice - Inquiry"
+    },
+    {
+      "document_module": "INVOICE SUMMARY - ALL",
+      "menu_name": "Invoice Summary-All"
+    },
+    {
+      "document_module": "QUOTATION REVISION SUMMARY",
+      "menu_name": "Quotation Revision"
+    },
+    {
+      "document_module": "AGING A/R REPORT",
+      "menu_name": "Aging AR Report"
+    },
+    {
+      "document_module": "SALES RETURN SUMMARY",
+      "menu_name": "Sales Return-Inquiry"
+    },
+    {
+      "document_module": "MANUAL SALES INVOICE SUMMARY",
+      "menu_name": "Manual Invoice-Inquiry"
+    },
+    {
+      "document_module": "PROFORMA INVOICE SUMMARY",
+      "menu_name": "Proforma Invoice-Inquiry"
+    },
+    {
+      "document_module": "AGED A/R",
+      "menu_name": "AgedAR"
+    },
+    {
+      "document_module": "SALES TYPE",
+      "menu_name": "Sales Type"
+    },
+    {
+      "document_module": "CUSTOMER TYPE",
+      "menu_name": "Customer Type"
+    },
+    {
+      "document_module": "PRODUCT SET",
+      "menu_name": "Product Set"
+    },
+    {
+      "document_module": "PRODUCT OFFER",
+      "menu_name": "Product Offer"
+    },
+    {
+      "document_module": "LEDGER ENQUIRY",
+      "menu_name": "Ledger Entry-Inquiry"
+    },
+    {
+      "document_module": "MANUAL INVOICE",
+      "menu_name": "Manual Invoice"
+    },
+    {
+      "document_module": "MANUAL CREDIT NOTE",
+      "menu_name": "Manual Credit Note"
+    },
+    {
+      "document_module": "DEFAULT TERMS AND CONDITION",
+      "menu_name": "Default Terms and Conditions"
+    },
+    {
+      "document_module": "SALES COMMISSION",
+      "menu_name": "Sales Commision"
+    }
+  ]
+}

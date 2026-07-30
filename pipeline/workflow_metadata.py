@@ -16,6 +16,7 @@ from threading import Lock
 from typing import Callable, Iterable, Optional
 
 from utils.prompt_contracts import create_structured_chat_completion
+from utils.token_tracker import track_response_usage
 
 
 WORKFLOW_METADATA_VERSION = 4
@@ -489,12 +490,18 @@ class SemanticWorkflowExtractor:
                     request_number=self._requests,
                 )
                 response = self._call_model(user_payload)
+                raw_content = response.choices[0].message.content or "{}"
+                track_response_usage(
+                    response,
+                    _SYSTEM_PROMPT + "\n" + user_payload,
+                    raw_content,
+                    caller="workflow_metadata_extraction",
+                )
                 self._emit_progress(
                     "request_complete",
                     attempt=attempt + 1,
                     elapsed_seconds=round(time.monotonic() - request_started, 2),
                 )
-                raw_content = response.choices[0].message.content or "{}"
                 payload = json.loads(raw_content)
                 candidates = payload.get("workflows", []) if isinstance(payload, dict) else []
                 if not isinstance(candidates, list):

@@ -933,7 +933,7 @@ def make_router_node(deps: "AgentDependencies"):
                     "was_rewritten": False,
                 }
 
-            if intent_val == "SCHEMA_QUERY":
+            if intent_val == "SCHEMA_QUERY" and source_route_override != "pdf_query":
                 return {
                     "intent": "schema_query",
                     "is_followup": False,
@@ -945,6 +945,11 @@ def make_router_node(deps: "AgentDependencies"):
                     "restart_with_query": None,
                     "was_rewritten": False,
                 }
+            if intent_val == "SCHEMA_QUERY":
+                log.info(
+                    "[Router] schema fast-path deferred to authoritative "
+                    "documentation route"
+                )
 
             if intent_val == "FOLLOWUP":
                 _force_db_modifier_followup = (

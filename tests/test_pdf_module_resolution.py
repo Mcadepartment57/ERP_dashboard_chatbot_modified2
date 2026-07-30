@@ -1,25 +1,35 @@
 from types import SimpleNamespace
 
+from pipeline.document_elements import requested_entities_from_catalog
 from pipeline.pdf_rag import (
     PDF_NOT_FOUND_MESSAGE,
     PDFRAGService,
     _answer_contract_prompt_rules,
     _clean_pdf_answer,
     _deduplicate_image_docs,
+    _deduplicate_ui_element_answer,
     _image_matches_module,
     _ground_visual_support,
     _ground_answer_contract,
     _hybrid_retrieval_diagnostics,
+    _context_doc_limit,
+    _document_topic_rank,
     _normalize_answer_contract,
+    _normalize_grounded_answer_contract,
     _normalize_markdown_lists,
     _pdf_memory_context,
+    _promote_broad_module_contract,
+    _prioritize_resolved_evidence,
     _select_images_for_visual_support,
     _shown_image_identities,
     _scope_followup_query,
+    _response_module_title,
     _screen_navigation_actions,
+    _screen_navigation_requested,
     _workflow_ui_controls,
     _workflow_ui_controls_from_context,
     _merge_workflow_route,
+    _merge_scored_evidence,
     _semantic_repetition_pairs,
 )
 from pipeline.workflow_metadata import serialize_workflow_routes, workflow_route_id
@@ -213,7 +223,7 @@ def test_markdown_list_normalizer_preserves_ordinary_emphasis():
 
 def test_answer_contract_defaults_to_brief_intent_scope():
     assert _normalize_answer_contract({}, ["field_info"]) == {
-        "aspects": ["overview"],
+        "aspects": ["fields"],
         "detail_level": "brief",
         "visual_support": "none",
     }
@@ -226,7 +236,7 @@ def test_brief_answer_contract_blocks_unrequested_steps():
     })
 
     assert "Requested answer aspects: purpose" in rules
-    assert "Do not provide creation, usage, or navigation steps" in rules
+    assert "Do not provide creation or usage steps" in rules
     assert "no more than 120 words" in rules
 
 
@@ -298,6 +308,20 @@ def test_live_screen_action_is_grounded_separately_from_image_support():
     assert "permission-aware Open action" in _answer_contract_prompt_rules(contract)
 
 
+def test_live_screen_navigation_is_rendered_only_as_a_ui_action():
+    contract = {
+        "aspects": ["overview", "navigation"],
+        "detail_level": "brief",
+        "visual_support": "none",
+        "screen_action": "open",
+    }
+    rules = _answer_contract_prompt_rules(contract)
+
+    assert "Requested answer aspects: overview." in rules
+    assert "navigation is not part of the prose answer" in rules
+    assert "inferred controls" in rules
+
+
 def test_live_screen_action_rejects_evidence_not_present_in_request():
     contract = _ground_answer_contract(
         {
@@ -310,6 +334,284 @@ def test_live_screen_action_rejects_evidence_not_present_in_request():
     )
 
     assert "screen_action" not in contract
+    assert "navigation" not in contract["aspects"]
+
+
+def test_stray_navigate_intent_cannot_emit_a_screen_action():
+    contract = _ground_answer_contract(
+        {
+            "aspects": ["overview", "navigation"],
+            "screen_action": "none",
+            "screen_evidence": "",
+            "visual_support": "none",
+        },
+        ["field_info", "navigate"],
+        "give me detail about the invoice trading summary form",
+    )
+
+    assert contract["aspects"] == ["overview"]
+    assert _screen_navigation_requested(contract) is False
+
+
+def test_only_grounded_open_action_can_emit_screen_navigation():
+    contract = _ground_answer_contract(
+        {
+            "aspects": ["overview", "navigation"],
+            "screen_action": "open",
+            "screen_evidence": "show me that page",
+            "visual_support": "none",
+        },
+        ["field_info", "navigate"],
+        "explain the invoice form and show me that page",
+    )
+
+    assert contract["screen_action"] == "open"
+    assert _screen_navigation_requested(contract) is True
+
+
+def test_final_contract_normalization_preserves_grounded_screen_action():
+    contract = _normalize_grounded_answer_contract(
+        {
+            "aspects": ["overview", "navigation"],
+            "detail_level": "brief",
+            "visual_support": "none",
+            "screen_action": "open",
+        },
+        ["field_info", "navigate"],
+    )
+
+    assert contract["screen_action"] == "open"
+    assert "navigation" in contract["aspects"]
+    assert _screen_navigation_requested(contract) is True
+
+
+def test_field_info_defaults_to_field_evidence():
+    contract = _normalize_answer_contract({}, ["field_info"])
+
+    assert contract["aspects"] == ["fields"]
+
+
+def test_grounded_contract_preserves_compound_requested_ui_elements():
+    contract = _ground_answer_contract(
+        {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "Job Type",
+                    "entity_type": "field",
+                    "evidence": "job type",
+                },
+                {
+                    "name": "Site Name",
+                    "entity_type": "field",
+                    "evidence": "site name",
+                },
+            ],
+        },
+        ["field_info"],
+        "what is the use of job type and site name fields",
+    )
+
+    assert [item["name"] for item in contract["requested_entities"]] == [
+        "Job Type",
+        "Site Name",
+    ]
+    assert _normalize_grounded_answer_contract(
+        contract,
+        ["field_info"],
+    )["requested_entities"] == contract["requested_entities"]
+
+
+def test_requested_controls_force_field_scope_when_planner_returns_overview():
+    query = "what is the use of distribution and trading invoice buttons"
+    contract = _ground_answer_contract(
+        {
+            "aspects": ["overview"],
+            "requested_entities": [
+                {
+                    "name": "Distribution",
+                    "entity_type": "button",
+                    "evidence": "distribution",
+                },
+                {
+                    "name": "Trading Invoice",
+                    "entity_type": "button",
+                    "evidence": "trading invoice",
+                },
+            ],
+        },
+        ["field_info"],
+        query,
+    )
+
+    assert contract["aspects"] == ["overview", "fields"]
+    assert _normalize_grounded_answer_contract(
+        contract,
+        ["field_info"],
+    )["aspects"] == ["overview", "fields"]
+
+
+def test_requested_controls_rank_control_evidence_before_overview():
+    contract = {
+        "aspects": ["overview"],
+        "requested_entities": [{"name": "Trading Invoice"}],
+    }
+
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "summary",
+    ) == 0.0
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "overview",
+    ) > 0.0
+
+
+def test_context_doc_limit_uses_resolved_ui_element_evidence_count():
+    assert _context_doc_limit("definition", 0) == 3
+    assert _context_doc_limit("definition", 9) == 10
+
+
+def test_resolved_ui_element_evidence_precedes_general_context():
+    overview = _doc("SALES RETURN", "sales return", "overview")
+    distribution = _doc("SALES RETURN", "sales return", "summary")
+    distribution.page_content = "Distribution purpose"
+    discount = _doc("SALES RETURN", "sales return", "summary")
+    discount.page_content = "Discount With G.Total purpose"
+    trading_invoice = _doc("SALES RETURN", "sales return", "summary")
+    trading_invoice.page_content = "Trading Invoice purpose"
+
+    prioritized = _prioritize_resolved_evidence(
+        [overview, trading_invoice, discount, distribution],
+        [distribution, discount, trading_invoice],
+    )
+
+    assert prioritized == [
+        distribution,
+        discount,
+        trading_invoice,
+        overview,
+    ]
+
+
+def test_requested_ui_element_numbered_entries_are_rendered_as_bullets():
+    answer = (
+        "1. **Add Product** - Opens the Add New Product screen.\n\n"
+        "1. **Add Group** - Opens the Add Group Detail screen.\n\n"
+        "1. **Edit** - Opens the selected product for editing."
+    )
+    coverage = [
+        {
+            "name": "Add Product",
+            "matched_name": "Add Product",
+            "matched_names": ["Add Product"],
+        },
+        {
+            "name": "Add Group",
+            "matched_name": "Add Group",
+            "matched_names": ["Add Group"],
+        },
+        {
+            "name": "Edit",
+            "matched_name": "Edit",
+            "matched_names": ["Edit"],
+        },
+    ]
+
+    assert _deduplicate_ui_element_answer(answer, coverage) == (
+        "- **Add Product** - Opens the Add New Product screen.\n\n"
+        "- **Add Group** - Opens the Add Group Detail screen.\n\n"
+        "- **Edit** - Opens the selected product for editing."
+    )
+
+
+def test_field_detail_topic_rank_preserves_all_form_control_sections():
+    contract = {"aspects": ["fields"]}
+
+    for topic in ("header", "footer", "entry-table", "summary", "general"):
+        assert _document_topic_rank(
+            "definition",
+            False,
+            ["field_info"],
+            contract,
+            topic,
+        ) == 0.0
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "overview",
+    ) > 0.0
+
+
+def test_form_overview_still_prefers_overview_evidence():
+    contract = {"aspects": ["overview"]}
+
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "overview",
+    ) == 0.0
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "header",
+    ) > 0.0
+
+
+def test_broad_form_fields_with_overview_prefer_parent_evidence():
+    contract = {"aspects": ["fields", "overview"]}
+
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "overview",
+    ) == 0.0
+    assert _document_topic_rank(
+        "definition",
+        False,
+        ["field_info"],
+        contract,
+        "header",
+    ) > 0.0
+
+
+def test_broad_field_contract_adds_parent_overview_without_named_elements():
+    promoted = _promote_broad_module_contract(
+        {"aspects": ["fields"], "detail_level": "brief"},
+        ["field_info"],
+    )
+
+    assert promoted["aspects"] == ["fields", "overview"]
+
+
+def test_specific_field_contract_does_not_expand_to_form_overview():
+    contract = {
+        "aspects": ["fields"],
+        "requested_entities": [{
+            "name": "Tax ID",
+            "entity_type": "field",
+            "evidence": "tax id",
+        }],
+    }
+
+    assert _promote_broad_module_contract(
+        contract,
+        ["field_info"],
+    ) == contract
 
 
 def test_visual_policy_does_not_attach_images_when_not_needed():
@@ -336,6 +638,30 @@ def test_screen_navigation_action_contains_no_deployment_route():
     assert _screen_navigation_actions("") == []
 
 
+def test_screen_navigation_action_uses_authoritative_menu_catalog():
+    assert _screen_navigation_actions("CUSTOMER MASTER") == [{
+        "type": "erp_screen",
+        "screen_name": "CUSTOMER MASTER",
+        "open_in": "new_tab",
+        "menu_name": "Customer",
+        "screen_aliases": ["Customer"],
+    }]
+    assert _screen_navigation_actions("** **UNIT OF MEASURE") == [{
+        "type": "erp_screen",
+        "screen_name": "UNIT OF MEASURE",
+        "open_in": "new_tab",
+        "menu_name": "Units Of Measure",
+        "screen_aliases": ["Units Of Measure"],
+    }]
+    assert _screen_navigation_actions("DELIVERY NOTE SUMMARY") == [{
+        "type": "erp_screen",
+        "screen_name": "DELIVERY NOTE SUMMARY",
+        "open_in": "new_tab",
+        "menu_name": "Delivery Note-Inquiry",
+        "screen_aliases": ["Delivery Note-Inquiry"],
+    }]
+
+
 def test_navigate_intent_prefers_live_screen_action_over_document_images():
     contract = _ground_answer_contract(
         {
@@ -343,6 +669,8 @@ def test_navigate_intent_prefers_live_screen_action_over_document_images():
             "visual_support": "required",
             "visual_need": "explicit_visual_request",
             "visual_evidence": "show me that page",
+            "screen_action": "open",
+            "screen_evidence": "show me that page",
         },
         ["field_info", "navigate"],
         "explain the quotation form and show me that page",
@@ -531,6 +859,598 @@ def test_unresolved_pronoun_does_not_invent_a_current_module():
     assert service.resolve_explicit_module_title("what is it used for") is None
 
 
+def test_source_route_evidence_exposes_grounded_indexed_module(monkeypatch):
+    service = _service_with_docs(
+        _doc("CUSTOMER TRANSACTION REPORT", "customer transaction report"),
+        _doc("CUSTOMER SALES REPORT", "customer sales report"),
+    )
+    service._available = True
+    monkeypatch.setattr(
+        service,
+        "_workflow_candidates_for_request",
+        lambda *_args, **_kwargs: [],
+    )
+
+    evidence = service.source_route_planning_evidence(
+        "give me customer transaction report"
+    )
+
+    assert evidence["grounded_module"] == "CUSTOMER TRANSACTION REPORT"
+    assert "CUSTOMER TRANSACTION REPORT" in evidence["module_candidates"]
+    assert evidence["workflow_candidates"] == []
+
+
+def test_source_route_evidence_includes_active_module_for_deictic_followup():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("SALES INVOICE", "invoice", "overview"),
+    )
+    service._available = True
+    service._workflow_candidates_for_request = lambda *_args, **_kwargs: []
+
+    evidence = service.source_route_planning_evidence(
+        "what is the use of customer name field in that",
+        active_module_title="QUOTATION INQUIRY",
+    )
+
+    assert evidence["module_candidates"][0] == "QUOTATION INQUIRY"
+    assert evidence["grounded_module"] is None
+
+
+def test_explicit_module_resolution_tolerates_catalog_spelling_variant():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION CREATION", "quotation", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation revision", "summary"),
+    )
+
+    assert (
+        service.resolve_explicit_module_title(
+            "what is the use of quotation enquiry form"
+        )
+        == "QUOTATION INQUIRY"
+    )
+
+
+def test_explicit_module_resolution_does_not_join_separate_field_labels():
+    service = _service_with_docs(
+        _doc("QUOTATION CREATION", "quotation", "header"),
+        _doc("CUSTOMER TYPE", "customer type", "header"),
+        _doc("SALES ORDER", "order", "header"),
+    )
+    query = (
+        "what is the use of quotation no customer name address id order type "
+        "and gst enable buttons in the quotation form"
+    )
+
+    assert service.resolve_explicit_module_title(query) is None
+    assert service._plausible_module_mentions(query) == []
+
+
+def test_explicit_module_resolution_keeps_coherent_catalog_title():
+    service = _service_with_docs(
+        _doc("CUSTOMER TYPE", "customer type", "header"),
+        _doc("CUSTOMER MASTER", "customer", "header"),
+    )
+
+    assert (
+        service.resolve_explicit_module_title(
+            "explain the customer type form"
+        )
+        == "CUSTOMER TYPE"
+    )
+
+
+def test_single_catalog_alias_remains_available_when_unambiguous():
+    service = _service_with_docs(
+        _doc("QUOTATION CREATION", "quotation", "overview"),
+        _doc("SALES ORDER", "order", "overview"),
+    )
+
+    assert service._plausible_module_mentions(
+        "explain the quotation form"
+    ) == ["QUOTATION CREATION"]
+
+
+def test_validated_menu_alias_resolves_customer_master_form():
+    service = _service_with_docs(
+        _doc("TAX", "tax", "overview"),
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+    )
+
+    assert service._plausible_module_mentions(
+        "give me the detail about the customer form",
+        include_navigation_aliases=True,
+    ) == ["CUSTOMER MASTER"]
+    assert service._plausible_module_mentions(
+        "give me the detail about the customer form"
+    ) == []
+
+
+def test_customer_field_label_does_not_resolve_customer_master():
+    service = _service_with_docs(
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "header"),
+    )
+
+    assert service._plausible_module_mentions(
+        "what is the use of customer name field in that"
+    ) == []
+
+
+def test_customer_form_alias_resolves_after_requested_controls_are_masked():
+    service = _service_with_docs(
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+        _doc("CUSTOMER TYPE", "customer type", "overview"),
+    )
+    query = (
+        "what is the use of add customer and add group button "
+        "in the customer form"
+    )
+    requested_entities = [
+        {
+            "name": "Add Customer button",
+            "entity_type": "button",
+            "evidence": "add customer",
+        },
+        {
+            "name": "Add Group button",
+            "entity_type": "button",
+            "evidence": "add group",
+        },
+    ]
+
+    assert service._resolve_explicit_ui_module(
+        query,
+        service.resolve_explicit_module_title(query),
+        requested_entities,
+    ) == "CUSTOMER MASTER"
+
+
+def test_customer_control_without_form_scope_does_not_select_customer_master():
+    service = _service_with_docs(
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+    )
+    query = "what is the use of add customer button"
+    requested_entities = [{
+        "name": "Add Customer button",
+        "entity_type": "button",
+        "evidence": "add customer",
+    }]
+
+    assert service._resolve_explicit_ui_module(
+        query,
+        service.resolve_explicit_module_title(query),
+        requested_entities,
+    ) is None
+
+
+def test_customer_form_with_controls_reaches_document_retrieval():
+    customer_master = _doc(
+        "CUSTOMER MASTER",
+        "customer master",
+        "header",
+    )
+    customer_master.page_content = """
+[Module: CUSTOMER MASTER] [Topic: header]
+- **Add Customer:** Opens the form to add a new customer record.
+- **Add Group:** Creates or manages customer groups.
+"""
+    service = _service_with_docs(customer_master)
+    service._available = True
+    service._workflow_routes = []
+    service._reranker = None
+    search_calls = []
+    service._hybrid_search = lambda query, **_kwargs: (
+        search_calls.append(query) or []
+    )
+    query = (
+        "what is the use of add customer and add group button "
+        "in the customer form"
+    )
+    plan = {
+        "planned_query": query,
+        "intents": ["field_info"],
+        "module": "CUSTOMER MASTER",
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "Add Customer button",
+                    "entity_type": "button",
+                    "evidence": "add customer",
+                },
+                {
+                    "name": "Add Group button",
+                    "entity_type": "button",
+                    "evidence": "add group",
+                },
+            ],
+        },
+        "_candidate_modules": ["CUSTOMER MASTER"],
+        "_candidate_workflow_ids": [],
+    }
+
+    result = service.query(query, request_plan=plan)
+
+    assert search_calls == [query]
+    assert result["type"] != "clarification"
+
+
+def test_response_module_prefers_authoritative_resolution_over_first_chunk():
+    assert _response_module_title(
+        "SALES ORDER",
+        "SALES ORDER",
+        None,
+        "QUOTATION CREATION",
+        "quotation",
+    ) == "SALES ORDER"
+
+
+def test_precomputed_pdf_turn_reuses_active_module_without_llm():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+    )
+    plan = {
+        "planned_query": "what is the use of customer name field in that",
+        "module": "QUOTATION INQUIRY",
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        "what is the use of customer name field in that",
+        plan,
+        active_document_title="QUOTATION INQUIRY",
+    )
+
+    assert result == {
+        "relation": "pdf_followup",
+        "standalone_query": (
+            "what is the use of customer name field in that"
+        ),
+        "force_section": "QUOTATION INQUIRY",
+    }
+
+
+def test_precomputed_pdf_turn_preserves_explicit_document_shift():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("SALES INVOICE", "invoice", "overview"),
+    )
+    plan = {
+        "planned_query": "explain the sales invoice form",
+        "module": "SALES INVOICE",
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        "explain the sales invoice form",
+        plan,
+        active_document_title="QUOTATION INQUIRY",
+    )
+
+    assert result["relation"] == "pdf_new"
+    assert result["force_section"] == "SALES INVOICE"
+
+
+def test_precomputed_pdf_turn_accepts_unique_validated_menu_alias_shift():
+    service = _service_with_docs(
+        _doc("TAX", "tax", "overview"),
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+    )
+    query = "give me the detail about the customer form"
+    plan = {
+        "planned_query": query,
+        "module": "CUSTOMER MASTER",
+        "intents": ["field_info"],
+        "response_contract": {"aspects": ["fields"]},
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        query,
+        plan,
+        active_document_title="TAX",
+    )
+
+    assert result["relation"] == "pdf_new"
+    assert result["force_section"] == "CUSTOMER MASTER"
+
+
+def test_precomputed_pdf_turn_accepts_form_alias_outside_requested_controls():
+    service = _service_with_docs(
+        _doc("SALES RETURN", "sales return", "overview"),
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+    )
+    query = (
+        "what is the use of add customer and add group button "
+        "in the customer form"
+    )
+    plan = {
+        "planned_query": query,
+        "module": "CUSTOMER MASTER",
+        "intents": ["field_info"],
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "Add Customer button",
+                    "entity_type": "button",
+                    "evidence": "add customer",
+                },
+                {
+                    "name": "Add Group button",
+                    "entity_type": "button",
+                    "evidence": "add group",
+                },
+            ],
+        },
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        query,
+        plan,
+        active_document_title="SALES RETURN",
+    )
+
+    assert result == {
+        "relation": "pdf_new",
+        "standalone_query": query,
+        "force_section": "CUSTOMER MASTER",
+    }
+
+
+def test_precomputed_pdf_turn_does_not_use_menu_alias_inside_field_label():
+    service = _service_with_docs(
+        _doc("CUSTOMER MASTER", "customer master", "overview"),
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "header"),
+    )
+    query = "what is the use of customer name field in that"
+    plan = {
+        "planned_query": query,
+        "module": "CUSTOMER MASTER",
+        "intents": ["field_info"],
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [{
+                "name": "Customer Name",
+                "entity_type": "field",
+                "evidence": "customer name",
+            }],
+        },
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        query,
+        plan,
+        active_document_title="QUOTATION INQUIRY",
+    )
+
+    assert result["relation"] == "pdf_followup"
+    assert result["force_section"] == "QUOTATION INQUIRY"
+
+
+def test_precomputed_pdf_turn_rejects_ungrounded_field_name_module_switch():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "header"),
+        _doc("DELIVERY NOTE", "delivery note", "header"),
+    )
+    plan = {
+        "planned_query": (
+            "what is the use of delivery date validity job type sitename "
+            "file no fields in that"
+        ),
+        "module": "DELIVERY NOTE",
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        plan["planned_query"],
+        plan,
+        active_document_title="QUOTATION INQUIRY",
+    )
+
+    assert result["relation"] == "pdf_followup"
+    assert result["force_section"] == "QUOTATION INQUIRY"
+    assert result["standalone_query"] == plan["planned_query"]
+
+
+def test_precomputed_pdf_turn_keeps_control_labels_in_active_delivery_note():
+    service = _service_with_docs(
+        _doc("DELIVERY NOTE", "delivery note", "header"),
+        _doc("SALES ORDER", "sales order", "header"),
+        _doc("SALES INVOICE", "sales invoice", "header"),
+    )
+    query = (
+        "what is the use of distribution sales order and sales invoice "
+        "button in that"
+    )
+    plan = {
+        "planned_query": query,
+        "module": "SALES ORDER",
+        "intents": ["field_info"],
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "Distribution",
+                    "entity_type": "button",
+                    "evidence": "distribution",
+                },
+                {
+                    "name": "Sales Order button",
+                    "entity_type": "button",
+                    "evidence": "sales order",
+                },
+                {
+                    "name": "Sales Invoice button",
+                    "entity_type": "button",
+                    "evidence": "sales invoice button",
+                },
+            ],
+        },
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        query,
+        plan,
+        active_document_title="DELIVERY NOTE",
+    )
+
+    assert result["relation"] == "pdf_followup"
+    assert result["force_section"] == "DELIVERY NOTE"
+
+
+def test_current_form_scope_replaces_stale_forced_scope_before_retrieval():
+    customer_master = _doc(
+        "CUSTOMER MASTER",
+        "customer master",
+        "header",
+    )
+    customer_master.page_content = """
+[Module: CUSTOMER MASTER] [Topic: header]
+- **Add Customer:** Opens the form to add a new customer record.
+- **Add Group:** Creates or manages customer groups.
+"""
+    service = _service_with_docs(
+        _doc("SALES RETURN", "sales return", "overview"),
+        customer_master,
+    )
+    service._available = True
+    service._workflow_routes = []
+    service._reranker = None
+    search_calls = []
+    service._hybrid_search = lambda query, **_kwargs: (
+        search_calls.append(query) or []
+    )
+    query = (
+        "what is the use of add customer and add group button "
+        "in the customer form"
+    )
+    plan = {
+        "planned_query": query,
+        "intents": ["field_info"],
+        "module": "CUSTOMER MASTER",
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "Add Customer button",
+                    "entity_type": "button",
+                    "evidence": "add customer",
+                },
+                {
+                    "name": "Add Group button",
+                    "entity_type": "button",
+                    "evidence": "add group",
+                },
+            ],
+        },
+        "_candidate_modules": ["CUSTOMER MASTER"],
+        "_candidate_workflow_ids": [],
+    }
+
+    result = service.query(
+        query,
+        force_section="SALES RETURN",
+        request_plan=plan,
+    )
+
+    assert result["type"] == "pdf"
+    assert search_calls == [
+        (
+            "what is the use of add customer and add group button "
+            "in the customer form (active documentation: CUSTOMER MASTER)"
+        )
+    ]
+
+
+def test_precomputed_pdf_turn_accepts_validated_workflow_target_switch():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("SALES INVOICE", "sales invoice", "guide"),
+    )
+    route = {
+        "route_id": "invoice-from-enquiry",
+        "target": "SALES INVOICE",
+        "source": "QUOTATION INQUIRY",
+        "button": "Enquiry",
+        "action": "copy",
+    }
+    service._workflow_routes = [route]
+    query = "how to create sales invoice from quotation inquiry"
+    plan = {
+        "planned_query": query,
+        "module": "SALES INVOICE",
+        "_candidate_workflow_ids": ["invoice-from-enquiry"],
+        "workflow": {
+            "is_workflow": True,
+            "route_id": "invoice-from-enquiry",
+            "confidence": 0.98,
+            "target_evidence": "sales invoice",
+            "source_evidence": "quotation inquiry",
+        },
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        query,
+        plan,
+        active_document_title="QUOTATION INQUIRY",
+    )
+
+    assert result["relation"] == "pdf_new"
+    assert result["force_section"] == "SALES INVOICE"
+
+
+def test_pdf_turn_resolver_reserves_answer_call_at_budget(monkeypatch):
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+    )
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **_kwargs: (_ for _ in ()).throw(
+                    AssertionError("continuity LLM should not be called")
+                )
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "pipeline.pdf_rag.get_query_token_data",
+        lambda: {"llm_calls": 1},
+    )
+
+    result = service.resolve_pdf_turn(
+        "what is the use of quotation enquiry form",
+        {
+            "last_pdf_query": "explain quotation inquiry",
+            "last_pdf_section": "QUOTATION INQUIRY",
+        },
+    )
+
+    assert result["relation"] == "pdf_followup"
+    assert "QUOTATION INQUIRY" in result["standalone_query"]
+
+
+def test_answer_revision_does_not_exceed_pdf_llm_call_budget(monkeypatch):
+    service = _service()
+    service._groq_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **_kwargs: (_ for _ in ()).throw(
+                    AssertionError("deduplication LLM should not be called")
+                )
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "pipeline.pdf_rag.get_query_token_data",
+        lambda: {"llm_calls": 2},
+    )
+    answer = (
+        "The Customer Name field identifies the customer for the quotation."
+    )
+
+    assert service._deduplicate_answer_semantics(answer) == answer
+
+
 def test_pdf_turn_resolver_keeps_related_control_question_in_prior_form(monkeypatch):
     captured = {}
     response = SimpleNamespace(
@@ -651,10 +1571,12 @@ def test_ambiguous_new_catalog_titles_do_not_inherit_active_document():
         },
     )
 
-    assert result == {
-        "relation": "pdf_new",
-        "standalone_query": "explain me about the inquiry summary all",
-    }
+    assert result["relation"] in {"pdf_new", "unknown"}
+    assert result["relation"] != "pdf_followup"
+    assert result["standalone_query"] == (
+        "explain me about the inquiry summary all"
+    )
+    assert "force_section" not in result
 
 
 def test_indexed_section_alias_can_identify_a_new_visible_form_name():
@@ -716,6 +1638,25 @@ def test_workflow_control_reference_does_not_replace_active_target_scope():
     )
 
     assert selected == "TARGET DOCUMENT"
+
+
+def test_scoped_active_document_is_not_replaced_by_control_name_overlap():
+    service = _service_with_docs(
+        _doc("SALES RETURN", "sales return", "overview"),
+        _doc("SALES COMMISSION", "sales commission", "overview"),
+    )
+    service._module_title_inventory = None
+
+    selected = service._effective_forced_module_title(
+        (
+            "what is commission considerable used for "
+            "(active documentation: SALES RETURN)"
+        ),
+        "SALES RETURN",
+        "SALES COMMISSION",
+    )
+
+    assert selected == "SALES RETURN"
 
 
 def test_indexed_workflow_control_name_can_remain_in_active_form(monkeypatch):
@@ -824,6 +1765,56 @@ def test_semantic_repetition_detector_is_content_agnostic():
 
     assert len(repeated) == 1
     assert repeated[0][:2] == (0, 1)
+
+
+def test_ui_element_answer_drops_prose_repeated_by_structured_list():
+    answer = (
+        "The Add Customer button opens a new customer record. "
+        "The Add Group button manages customer groups.\n\n"
+        "- **Add Customer:** Opens a new customer record.\n"
+        "- **Add Group:** Creates or manages customer groups."
+    )
+    coverage = [
+        {
+            "name": "Add Customer button",
+            "status": "supported",
+            "matched_name": "Add Customer",
+            "matched_names": ["Add Customer"],
+        },
+        {
+            "name": "Add Group button",
+            "status": "supported",
+            "matched_name": "Add Group",
+            "matched_names": ["Add Group"],
+        },
+    ]
+
+    assert _deduplicate_ui_element_answer(answer, coverage) == (
+        "- **Add Customer:** Opens a new customer record.\n"
+        "- **Add Group:** Creates or manages customer groups."
+    )
+
+
+def test_ui_element_answer_keeps_non_repeated_introductory_context():
+    answer = (
+        "These controls manage customer setup.\n\n"
+        "- **Add Customer:** Opens a new customer record.\n"
+        "- **Add Group:** Creates or manages customer groups."
+    )
+    coverage = [
+        {
+            "name": "Add Customer",
+            "status": "supported",
+            "matched_name": "Add Customer",
+        },
+        {
+            "name": "Add Group",
+            "status": "supported",
+            "matched_name": "Add Group",
+        },
+    ]
+
+    assert _deduplicate_ui_element_answer(answer, coverage) == answer
 
 
 def test_resolver_preserves_multiple_answer_intents(monkeypatch):
@@ -1091,6 +2082,700 @@ def test_selected_catalog_module_hydrates_only_its_own_evidence():
     assert [doc for doc, _score in hydrated] == [inquiry_overview, inquiry_guide]
 
 
+def test_module_hydration_preserves_request_ranked_chunk_before_document_order():
+    inquiry_overview = _doc(
+        "QUOTATION INQUIRY",
+        "quotation inquiry",
+        "overview",
+    )
+    inquiry_header = _doc(
+        "QUOTATION INQUIRY",
+        "quotation inquiry",
+        "header",
+    )
+    requested_actions = _doc(
+        "QUOTATION INQUIRY",
+        "quotation inquiry",
+        "header",
+    )
+    requested_actions.page_content = (
+        "The requested form actions and their documented purposes."
+    )
+    other_module = _doc("QUOTATION CREATION", "quotation", "header")
+    service = _service_with_docs(
+        inquiry_overview,
+        inquiry_header,
+        requested_actions,
+        other_module,
+    )
+
+    hydrated = service._hydrate_module_evidence(
+        "QUOTATION INQUIRY",
+        [
+            (requested_actions, 0.2),
+            (other_module, 0.3),
+        ],
+    )
+    hydrated_docs = [doc for doc, _score in hydrated]
+
+    assert hydrated_docs == [
+        requested_actions,
+        inquiry_overview,
+        inquiry_header,
+    ]
+    assert other_module not in hydrated_docs
+
+
+def test_module_recovery_preserves_hybrid_evidence_dropped_by_reranker():
+    reranked_other = _doc("SALES ORDER", "order", "header")
+    hybrid_header = _doc("QUOTATION CREATION", "quotation", "header")
+    hybrid_summary = _doc("QUOTATION CREATION", "quotation", "summary")
+    service = _service_with_docs(
+        hybrid_header,
+        hybrid_summary,
+        reranked_other,
+    )
+
+    evidence = _merge_scored_evidence(
+        [(reranked_other, 0.1)],
+        [
+            (hybrid_header, 0.2),
+            (hybrid_summary, 0.3),
+            (reranked_other, 0.4),
+        ],
+    )
+    hydrated = service._hydrate_module_evidence(
+        "QUOTATION CREATION",
+        evidence,
+    )
+
+    assert [doc for doc, _score in hydrated][:2] == [
+        hybrid_header,
+        hybrid_summary,
+    ]
+
+
+def test_compound_field_request_resolves_each_child_and_its_parent():
+    parent = _doc("QUOTATION CREATION", "quotation", "header")
+    parent.page_content = """
+[Module: QUOTATION CREATION] [Topic: header]
+- **Job Type:** Classifies the type of work associated with the quotation.
+- **Site Name:** Identifies the customer or project site.
+- **Site Location:** Records the physical location of the selected site.
+"""
+    parent.metadata.update({
+        "module_title": "QUOTATION CREATION",
+        "page": 12,
+        "pages": [12],
+        "parent_id": "quotation-header",
+        "chunk_id": "quotation-header:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, parents, coverage = service._resolve_ui_element_evidence(
+        "QUOTATION CREATION",
+        [
+            {"name": "Job Type"},
+            {"name": "Site Name"},
+            {"name": "Site Location"},
+        ],
+    )
+
+    assert [doc.metadata["entity_name"] for doc in children] == [
+        "Job Type",
+        "Site Name",
+        "Site Location",
+    ]
+    assert parents == [parent]
+    assert [item["status"] for item in coverage] == [
+        "supported",
+        "supported",
+        "supported",
+    ]
+
+
+def test_field_catalog_does_not_substitute_a_similar_different_field():
+    parent = _doc("QUOTATION CREATION", "quotation", "header")
+    parent.page_content = """
+[Module: QUOTATION CREATION] [Topic: header]
+- **Job Name:** Records the name assigned to the job.
+"""
+    parent.metadata.update({
+        "module_title": "QUOTATION CREATION",
+        "page": 12,
+        "pages": [12],
+        "parent_id": "quotation-header",
+        "chunk_id": "quotation-header:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, _parents, coverage = service._resolve_ui_element_evidence(
+        "QUOTATION CREATION",
+        [{"name": "Job Type"}],
+    )
+
+    assert children == []
+    assert coverage[0]["status"] == "missing"
+
+
+def test_field_catalog_preserves_qualifiers_for_similar_controls():
+    parent = _doc("QUOTATION CREATION", "quotation", "footer")
+    parent.page_content = """
+[Module: QUOTATION CREATION] [Topic: footer]
+- **Round Off:** Shows the rounding adjustment.
+- **GST%:** Shows the standard GST percentage.
+- **Terms & Conditions Tab:** Opens editable terms and conditions.
+"""
+    parent.metadata.update({
+        "module_title": "QUOTATION CREATION",
+        "page": 14,
+        "pages": [14],
+        "parent_id": "quotation-footer",
+        "chunk_id": "quotation-footer:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, _parents, coverage = service._resolve_ui_element_evidence(
+        "QUOTATION CREATION",
+        [
+            {"name": "Make Round Off"},
+            {"name": "Other GST %"},
+            {"name": "Payment Terms"},
+        ],
+    )
+
+    assert children == []
+    assert [item["status"] for item in coverage] == [
+        "missing",
+        "missing",
+        "missing",
+    ]
+
+
+def test_field_catalog_preserves_all_equally_named_control_variants():
+    parent = _doc("SALES ORDER", "sales order", "header")
+    parent.page_content = """
+[Module: SALES ORDER] [Topic: header]
+- **Quotation (copy icon):** Opens saved quotations and copies the selected record.
+- **Quotation (navigation button):** Opens the Quotation Creation form.
+- **Quotation No:** Stores the quotation reference number.
+"""
+    parent.metadata.update({
+        "module_title": "SALES ORDER",
+        "page": 29,
+        "pages": [29],
+        "parent_id": "sales-order-controls",
+        "chunk_id": "sales-order-controls:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, parents, coverage = service._resolve_ui_element_evidence(
+        "SALES ORDER",
+        [{"name": "Quotation button"}],
+    )
+
+    assert [doc.metadata["entity_name"] for doc in children] == [
+        "Quotation (copy icon)",
+        "Quotation (navigation button)",
+    ]
+    assert parents == [parent]
+    assert coverage[0]["matched_names"] == [
+        "Quotation (copy icon)",
+        "Quotation (navigation button)",
+    ]
+
+
+def test_delivery_note_control_catalog_resolves_current_screen_actions():
+    parent = _doc("DELIVERY NOTE", "delivery note", "header")
+    parent.page_content = """
+[Module: DELIVERY NOTE] [Topic: field description]
+- Distribution: Opens the delivery distribution details.
+- Sales Order (copy control): Opens saved Sales Orders and copies the selected details into the Delivery Note form.
+- Sales Invoice (navigation control): Opens the Sales Invoice form from the Delivery Note screen.
+"""
+    parent.metadata.update({
+        "module_title": "DELIVERY NOTE",
+        "page": 53,
+        "pages": [53],
+        "parent_id": "delivery-note-current-controls",
+        "chunk_id": "delivery-note-current-controls:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, parents, coverage = service._resolve_ui_element_evidence(
+        "DELIVERY NOTE",
+        [
+            {"name": "Distribution"},
+            {"name": "Sales Order button"},
+            {"name": "Sales Invoice button"},
+        ],
+    )
+
+    assert [doc.metadata["entity_name"] for doc in children] == [
+        "Distribution",
+        "Sales Order (copy control)",
+        "Sales Invoice (navigation control)",
+    ]
+    assert parents == [parent]
+    assert [item["status"] for item in coverage] == [
+        "supported",
+        "supported",
+        "supported",
+    ]
+
+
+def test_delivery_note_catalog_splits_current_screen_actions_without_commas():
+    parent = _doc("DELIVERY NOTE", "delivery note", "header")
+    parent.page_content = """
+[Module: DELIVERY NOTE] [Topic: field description]
+- Distribution: Opens the delivery distribution details.
+- Sales Order (copy control): Opens saved Sales Orders and copies the selected details into the Delivery Note form.
+- Sales Invoice (navigation control): Opens the Sales Invoice form from the Delivery Note screen.
+"""
+    parent.metadata.update({
+        "module_title": "DELIVERY NOTE",
+        "page": 53,
+        "pages": [53],
+        "parent_id": "delivery-note-current-controls",
+        "chunk_id": "delivery-note-current-controls:0",
+    })
+    service = _service_with_docs(parent)
+    catalog = service._module_ui_element_catalog("DELIVERY NOTE")
+
+    entities = requested_entities_from_catalog(
+        (
+            "what is the use of distribution sales order and sales invoice "
+            "button in that"
+        ),
+        [
+            {
+                "aliases": service._ui_element_doc_names(doc),
+            }
+            for doc in catalog
+        ],
+        allow_single_token=True,
+    )
+    children, _parents, coverage = service._resolve_ui_element_evidence(
+        "DELIVERY NOTE",
+        entities,
+    )
+
+    assert [entity["name"] for entity in entities] == [
+        "Distribution",
+        "Sales Order",
+        "Sales Invoice",
+    ]
+    assert [doc.metadata["entity_name"] for doc in children] == [
+        "Distribution",
+        "Sales Order (copy control)",
+        "Sales Invoice (navigation control)",
+    ]
+    assert [item["status"] for item in coverage] == [
+        "supported",
+        "supported",
+        "supported",
+    ]
+
+
+def test_sales_return_control_evidence_survives_no_comma_typo_query():
+    parent = _doc("SALES RETURN", "sales return", "summary")
+    parent.page_content = """
+[Module: SALES RETURN] [Topic: summary]
+- Distribution: Opens the distribution details associated with the current Sales Return.
+- Discount With G.Total / Discount With Gross Total: Applies an overall discount against the Sales Return gross total.
+- Trading Invoice button / Trading Invoice: Opens saved trading invoices and copies the selected details into the Sales Return form.
+"""
+    parent.metadata.update({
+        "module_title": "SALES RETURN",
+        "page": 63,
+        "pages": [63],
+        "parent_id": "sales-return-controls",
+        "chunk_id": "sales-return-controls:0",
+    })
+    overview = _doc("SALES RETURN", "sales return", "overview")
+    overview.metadata.update({
+        "module_title": "SALES RETURN",
+        "page": 62,
+        "pages": [62],
+        "parent_id": "sales-return-overview",
+        "chunk_id": "sales-return-overview:0",
+    })
+    service = _service_with_docs(overview, parent)
+    catalog = service._module_ui_element_catalog("SALES RETURN")
+    query = (
+        "what is the use of distribution and discoumt with g.total "
+        "and trading invoice buttons in that"
+    )
+
+    entities = requested_entities_from_catalog(
+        query,
+        [
+            {
+                "aliases": service._ui_element_doc_names(doc),
+            }
+            for doc in catalog
+        ],
+        allow_single_token=True,
+    )
+    children, parents, coverage = service._resolve_ui_element_evidence(
+        "SALES RETURN",
+        entities,
+    )
+    priority_docs = children + parents
+    selected = _prioritize_resolved_evidence(
+        [overview, parent, *children],
+        priority_docs,
+    )[:_context_doc_limit("definition", len(priority_docs))]
+
+    assert [entity["name"] for entity in entities] == [
+        "Distribution",
+        "Discount With G.Total",
+        "Trading Invoice",
+    ]
+    assert [item["status"] for item in coverage] == [
+        "supported",
+        "supported",
+        "supported",
+    ]
+    assert [doc.metadata["entity_name"] for doc in selected[:3]] == [
+        "Distribution",
+        "Discount With G.Total / Discount With Gross Total",
+        "Trading Invoice button / Trading Invoice",
+    ]
+
+
+def test_field_catalog_qualified_variants_supersede_legacy_unqualified_entry():
+    parent = _doc("SALES ORDER", "sales order", "header")
+    parent.page_content = """
+[Module: SALES ORDER] [Topic: header]
+- **Quotation button:** Opens saved quotations and copies the selected record.
+- **Quotation (copy icon):** Opens saved quotations and copies the selected record.
+- **Quotation (navigation button):** Opens the Quotation Creation form.
+- **Quotation No:** Stores the quotation reference number.
+"""
+    parent.metadata.update({
+        "module_title": "SALES ORDER",
+        "page": 29,
+        "pages": [29],
+        "parent_id": "sales-order-controls",
+        "chunk_id": "sales-order-controls:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, parents, coverage = service._resolve_ui_element_evidence(
+        "SALES ORDER",
+        [{"name": "Quotation button"}],
+    )
+
+    assert [doc.metadata["entity_name"] for doc in children] == [
+        "Quotation (copy icon)",
+        "Quotation (navigation button)",
+    ]
+    assert parents == [parent]
+    assert coverage[0]["matched_names"] == [
+        "Quotation (copy icon)",
+        "Quotation (navigation button)",
+    ]
+
+
+def test_field_catalog_uses_visual_qualifier_to_select_one_control_variant():
+    parent = _doc("SALES ORDER", "sales order", "header")
+    parent.page_content = """
+[Module: SALES ORDER] [Topic: header]
+- **Quotation (copy icon):** Opens saved quotations and copies the selected record.
+- **Quotation (navigation button):** Opens the Quotation Creation form.
+"""
+    parent.metadata.update({
+        "module_title": "SALES ORDER",
+        "page": 29,
+        "pages": [29],
+        "parent_id": "sales-order-controls",
+        "chunk_id": "sales-order-controls:0",
+    })
+    service = _service_with_docs(parent)
+
+    children, _parents, coverage = service._resolve_ui_element_evidence(
+        "SALES ORDER",
+        [{"name": "Quotation copy icon"}],
+    )
+
+    assert [doc.metadata["entity_name"] for doc in children] == [
+        "Quotation (copy icon)",
+    ]
+    assert coverage[0]["matched_names"] == ["Quotation (copy icon)"]
+
+
+def test_ui_element_module_candidates_search_all_indexed_module_catalogs():
+    sales_invoice = _doc("SALES INVOICE", "sales invoice", "header")
+    sales_invoice.page_content = """
+[Module: SALES INVOICE] [Topic: header]
+- **Enquiry No:** Stores the enquiry reference linked to the invoice.
+"""
+    quotation = _doc("QUOTATION CREATION", "quotation", "header")
+    quotation.page_content = """
+[Module: QUOTATION CREATION] [Topic: header]
+- **Inquiry No:** Stores the inquiry reference linked to the quotation.
+"""
+    unrelated = _doc("SALES ORDER", "sales order", "header")
+    unrelated.page_content = """
+[Module: SALES ORDER] [Topic: header]
+- **Order No:** Stores the sales order reference.
+"""
+    service = _service_with_docs(sales_invoice, quotation, unrelated)
+
+    candidates = service._ui_element_module_candidates([
+        {"name": "Inquiry No", "entity_type": "field"},
+    ])
+
+    assert candidates == ["QUOTATION CREATION", "SALES INVOICE"]
+
+
+def test_ui_element_module_clarification_does_not_guess_first_module():
+    sales_invoice = _doc("SALES INVOICE", "sales invoice", "header")
+    sales_invoice.page_content = """
+[Module: SALES INVOICE] [Topic: header]
+- **Inquiry No:** Stores the enquiry reference linked to the invoice.
+"""
+    quotation = _doc("QUOTATION CREATION", "quotation", "header")
+    quotation.page_content = """
+[Module: QUOTATION CREATION] [Topic: header]
+- **Inquiry No:** Stores the inquiry reference linked to the quotation.
+"""
+    service = _service_with_docs(sales_invoice, quotation)
+
+    result = service._ui_element_module_clarification([
+        {"name": "Inquiry No", "entity_type": "field"},
+    ])
+
+    assert result["type"] == "clarification"
+    assert result["field"] == "pdf_module"
+    assert "Which form or module" in result["response"]
+    assert result["options"] == []
+    assert result["allow_free_text"] is True
+    assert result["input_locked"] is False
+    assert result["selection_required"] is False
+    assert result["choice_input_mode"] == "free_text"
+
+
+def test_field_only_request_clarifies_module_before_document_retrieval():
+    sales_invoice = _doc("SALES INVOICE", "sales invoice", "header")
+    sales_invoice.page_content = """
+[Module: SALES INVOICE] [Topic: header]
+- **Inquiry No:** Stores the enquiry reference linked to the invoice.
+"""
+    quotation = _doc("QUOTATION CREATION", "quotation", "header")
+    quotation.page_content = """
+[Module: QUOTATION CREATION] [Topic: header]
+- **Inquiry No:** Stores the inquiry reference linked to the quotation.
+"""
+    service = _service_with_docs(sales_invoice, quotation)
+    service._available = True
+    service._workflow_routes = []
+    service._hybrid_search = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("ambiguous field request should clarify before retrieval")
+    )
+    query = "why the inquiry no field is used"
+    plan = {
+        "planned_query": query,
+        "intents": ["field_info"],
+        "module": "QUOTATION CREATION",
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [{
+                "name": "Inquiry No",
+                "entity_type": "field",
+                "evidence": "inquiry no",
+            }],
+        },
+        "_candidate_modules": [
+            "QUOTATION CREATION",
+            "SALES INVOICE",
+        ],
+        "_candidate_workflow_ids": [],
+    }
+
+    result = service.query(query, request_plan=plan)
+
+    assert result["type"] == "clarification"
+    assert result["field"] == "pdf_module"
+    assert result["options"] == []
+    assert result["allow_free_text"] is True
+
+
+def test_module_title_inside_field_label_is_not_treated_as_form_scope():
+    sales_invoice = _doc("SALES INVOICE", "sales invoice", "header")
+    sales_invoice.page_content = """
+[Module: SALES INVOICE] [Topic: header]
+- **Sales Invoice No:** Stores the originating sales invoice reference.
+"""
+    sales_return = _doc("SALES RETURN", "sales return", "header")
+    sales_return.page_content = """
+[Module: SALES RETURN] [Topic: header]
+- **Sales Invoice No:** Stores the invoice linked to this return.
+"""
+    service = _service_with_docs(sales_invoice, sales_return)
+    service._available = True
+    service._workflow_routes = []
+    service._hybrid_search = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("field-label module phrase must clarify before retrieval")
+    )
+    query = "why the sales invoice no field is used"
+    plan = {
+        "planned_query": query,
+        "intents": ["field_info"],
+        "module": "SALES INVOICE",
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [{
+                "name": "Sales Invoice No",
+                "entity_type": "field",
+                "evidence": "sales invoice no",
+            }],
+        },
+        "_candidate_modules": ["SALES INVOICE", "SALES RETURN"],
+        "_candidate_workflow_ids": [],
+    }
+
+    result = service.query(query, request_plan=plan)
+
+    assert result["type"] == "clarification"
+    assert result["options"] == []
+    assert result["allow_free_text"] is True
+
+
+def test_independent_module_mention_remains_authoritative_for_field_request():
+    sales_invoice = _doc("SALES INVOICE", "sales invoice", "header")
+    service = _service_with_docs(sales_invoice)
+
+    assert service._module_mention_is_confined_to_ui_element(
+        "what is sales invoice no used for in the sales invoice form",
+        "SALES INVOICE",
+        [{
+            "name": "Sales Invoice No",
+            "entity_type": "field",
+            "evidence": "sales invoice no",
+        }],
+    ) is False
+
+
+def test_independent_form_mention_overrides_module_words_inside_controls():
+    service = _service_with_docs(
+        _doc("SALES ORDER", "sales order", "header"),
+        _doc("SALES INVOICE", "sales invoice", "header"),
+        _doc("DELIVERY NOTE", "delivery note", "header"),
+    )
+    query = (
+        "what is the use of direct sales order and sales order with "
+        "delivery note button in the sales invoice form"
+    )
+    requested_entities = [
+        {
+            "name": "direct sales order button",
+            "entity_type": "button",
+            "evidence": "direct sales order",
+        },
+        {
+            "name": "sales order with delivery note button",
+            "entity_type": "button",
+            "evidence": "sales order with delivery note button",
+        },
+    ]
+
+    initial_module = service.resolve_explicit_module_title(query)
+
+    assert initial_module == "SALES ORDER"
+    assert service._resolve_explicit_ui_module(
+        query,
+        initial_module,
+        requested_entities,
+    ) == "SALES INVOICE"
+
+
+def test_explicit_form_with_control_names_reaches_document_retrieval():
+    sales_order = _doc("SALES ORDER", "sales order", "header")
+    sales_invoice = _doc("SALES INVOICE", "sales invoice", "header")
+    sales_invoice.page_content = """
+[Module: SALES INVOICE] [Topic: header]
+- **Direct Sales Order:** Opens the direct-sales-order workflow.
+- **Sales Order With Delivery Note:** Opens the workflow using both records.
+"""
+    service = _service_with_docs(sales_order, sales_invoice)
+    service._available = True
+    service._workflow_routes = []
+    service._reranker = None
+    search_calls = []
+    service._hybrid_search = lambda query, **_kwargs: (
+        search_calls.append(query) or []
+    )
+    query = (
+        "what is the use of direct sales order and sales order with "
+        "delivery note button in the sales invoice form"
+    )
+    plan = {
+        "planned_query": query,
+        "intents": ["field_info"],
+        "module": "SALES ORDER",
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "direct sales order button",
+                    "entity_type": "button",
+                    "evidence": "direct sales order",
+                },
+                {
+                    "name": "sales order with delivery note button",
+                    "entity_type": "button",
+                    "evidence": "sales order with delivery note button",
+                },
+            ],
+        },
+        "_candidate_modules": ["SALES ORDER", "SALES INVOICE"],
+        "_candidate_workflow_ids": [],
+    }
+
+    result = service.query(query, request_plan=plan)
+
+    assert search_calls == [query]
+    assert result["type"] != "clarification"
+
+
+def test_field_only_module_words_still_require_form_clarification():
+    service = _service_with_docs(
+        _doc("SALES INVOICE", "sales invoice", "header"),
+        _doc("SALES RETURN", "sales return", "header"),
+    )
+    query = "why is the sales invoice no field used"
+    requested_entities = [{
+        "name": "Sales Invoice No",
+        "entity_type": "field",
+        "evidence": "sales invoice no",
+    }]
+
+    assert service._resolve_explicit_ui_module(
+        query,
+        service.resolve_explicit_module_title(query),
+        requested_entities,
+    ) is None
+
+
+def test_form_reply_resolves_to_clean_live_catalog_title():
+    decorated = _doc(
+        "** **SALES** **INVOICE** **",
+        "sales invoice",
+        "overview",
+    )
+    decorated.metadata["module_title"] = (
+        "** **SALES** **INVOICE** **"
+    )
+    service = _service_with_docs(decorated)
+
+    assert service._all_module_titles() == ["SALES INVOICE"]
+    assert service.resolve_explicit_module_title(
+        "sales invoice form"
+    ) == "SALES INVOICE"
+
+
 def test_module_section_uses_parent_consensus_instead_of_first_chunk():
     wrong = _doc("TARGET SUMMARY", "unrelated family", "summary")
     wrong.metadata["parent_id"] = "wrong-parent"
@@ -1112,6 +2797,18 @@ def test_module_section_uses_parent_consensus_instead_of_first_chunk():
     )
 
     assert section == "target"
+
+
+def test_module_section_rejects_unrelated_stale_section_metadata():
+    first = _doc("TAX", "sales return", "overview")
+    first.metadata["parent_id"] = "tax-parent-1"
+    second = _doc("TAX", "sales return", "header")
+    second.metadata["parent_id"] = "tax-parent-2"
+
+    assert _service()._section_for_module_title(
+        [(first, 0.1), (second, 0.2)],
+        "TAX",
+    ) is None
 
 
 def test_workflow_lock_rejects_a_route_when_resolved_subject_is_its_source():

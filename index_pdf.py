@@ -18,6 +18,8 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
+import threading
+import uuid
 import fitz
 import pymupdf4llm
 
@@ -46,6 +48,12 @@ from pipeline.workflow_metadata import (
     serialize_workflow_routes,
     workflow_route_key,
     WorkflowExtractionError,
+)
+from pipeline.document_elements import (
+    element_name_key,
+    extract_documented_ui_elements,
+    render_ui_element_fact,
+    serialize_element_names,
 )
 
 
@@ -198,6 +206,19 @@ def _module_marker_boundary(text: str, marker_start: int, module_title: str) -> 
 def _module_title_key(title: str) -> str:
     """Return a stable comparison key for structural module labels."""
     return " ".join(str(title or "").casefold().split())
+
+
+def _section_owned_by_module(section: str, module_title: str) -> str:
+    """Keep a detected section only when it belongs to the marked module."""
+    section_key = _module_title_key(section)
+    module_key = _module_title_key(module_title)
+    if not module_key or module_key == "general":
+        return section or "general"
+    if not section_key or section_key == "general":
+        return module_key
+    if set(section_key.split()) & set(module_key.split()):
+        return section
+    return module_key
 
 
 def split_page_by_module_markers(text: str, inherited_module_title: str) -> list[tuple[str, str]]:
@@ -578,6 +599,87 @@ def _stable_parent_id(metadata: dict, segment_index: int) -> str:
         str(segment_index),
     ))
     return hashlib.sha1(identity.encode("utf-8")).hexdigest()[:16]
+
+
+def build_ui_element_documents(source_docs):
+    """Create small field/control children linked to their source sections."""
+    element_docs = []
+    seen = set()
+    for source_doc in source_docs:
+        metadata = source_doc.metadata
+        if (
+            metadata.get("type") == "image_caption"
+            or metadata.get("semantic_workflow")
+            or metadata.get("knowledge_unit") == "ui_element"
+        ):
+            continue
+
+        module_title = metadata.get(
+            "module_title",
+            metadata.get("section", "general"),
+        )
+        for fact_index, fact in enumerate(
+            extract_documented_ui_elements(source_doc.page_content)
+        ):
+            identity = (
+                element_name_key(module_title),
+                element_name_key(fact.get("canonical_name")),
+                element_name_key(fact.get("description")),
+            )
+            if not all(identity) or identity in seen:
+                continue
+            seen.add(identity)
+
+            source_parent_id = str(
+                metadata.get("parent_id")
+                or metadata.get("chunk_id")
+                or _stable_parent_id(metadata, fact_index)
+            )
+            fact_identity = "|".join((
+                source_parent_id,
+                str(metadata.get("page", "")),
+                fact["canonical_name"],
+                fact["description"],
+            ))
+            fact_id = "ui-" + hashlib.sha1(
+                fact_identity.encode("utf-8")
+            ).hexdigest()[:16]
+
+            element_docs.append(LangChainDocument(
+                page_content=render_ui_element_fact(fact),
+                metadata={
+                    "source": metadata.get("source", ""),
+                    "type": "text",
+                    "page": metadata.get("page", 0),
+                    "pages": metadata.get("pages")
+                    or [metadata.get("page", 0)],
+                    "section": metadata.get("section", "general"),
+                    "module_title": module_title,
+                    "subsection": metadata.get("subsection", ""),
+                    "topic": metadata.get("topic", "general"),
+                    "parent_id": fact_id,
+                    "source_parent_id": source_parent_id,
+                    "source_parent_chunk_id": metadata.get("chunk_id", ""),
+                    "chunk_index": 0,
+                    "total_chunks": 1,
+                    "chunk_id": f"{fact_id}:0",
+                    "step_numbers": [],
+                    "has_steps": False,
+                    "knowledge_unit": "ui_element",
+                    "entity_type": fact.get("entity_type", "ui_element"),
+                    "entity_name": fact["canonical_name"],
+                    "entity_names": serialize_element_names(
+                        fact.get("aliases", [])
+                    ),
+                    "entity_description": fact["description"],
+                },
+            ))
+
+    print(
+        "Structured UI-element children created: "
+        f"{len(element_docs)} from {len(source_docs)} source chunks"
+    )
+    return element_docs
 
 
 def _workflow_analysis_windows(grouped_docs):
@@ -1084,8 +1186,12 @@ def extract_text_and_images(pdf_path: str):
         for segment_text, segment_module_title in page_segments:
             module_title = segment_module_title or inherited_title
             current_module_title = module_title
+            segment_section = _section_owned_by_module(
+                section,
+                module_title,
+            )
             print(
-                f"Processing page {page_num+1} | section: {section} | "
+                f"Processing page {page_num+1} | section: {segment_section} | "
                 f"module: {module_title}"
             )
             documents.append(
@@ -1095,7 +1201,7 @@ def extract_text_and_images(pdf_path: str):
                         "source": pdf_path,
                         "type": "text",
                         "page": page_num + 1,
-                        "section": section,
+                        "section": segment_section,
                         "module_title": module_title,
                     },
                 )
@@ -1460,7 +1566,8 @@ def build_index():
 
     print(f"Step-aware splits: {step_split_count} sections")
 
-    split_docs = final_docs + image_docs
+    element_docs = build_ui_element_documents(final_docs)
+    split_docs = final_docs + element_docs + image_docs
 
     print(f"Total chunks after section-aware splitting: {len(split_docs)}")
 
@@ -1507,8 +1614,102 @@ def build_index():
 # Main
 # ---------------------------------------------------
 
+def _configure_index_usage_tracking():
+    """Charge external indexing-model usage to the configured quota row."""
+    from db import usage_limit_repository
+    import config
+    from utils.token_tracker import (
+        get_query_token_data,
+        reset_query_tokens,
+        set_query_charge_callback,
+        set_query_metadata,
+    )
+
+    request_id = f"index-pdf-{uuid.uuid4().hex}"
+    actor_user_id = os.getenv("INDEXING_ACTOR_USER_ID", "index_pdf").strip()
+    company_id = usage_limit_repository.get_company_code()
+    quota_user_id = (
+        actor_user_id if config.QUOTA_SCOPE == "user" else ""
+    )
+    reset_query_tokens()
+    set_query_metadata(
+        request_id=request_id,
+        provider=config.LLM_PROVIDER,
+        model=os.getenv("PDF_WORKFLOW_MODEL", config.LLM_MODEL),
+        company_id=company_id,
+        user_id=actor_user_id,
+    )
+
+    if not company_id:
+        print(
+            "Workflow LLM usage tracking warning: company code could not be "
+            "resolved, so tblusage_limit cannot be updated.",
+            flush=True,
+        )
+        return lambda: None
+
+    charged_tokens = 0
+    charge_lock = threading.Lock()
+
+    def charge(new_tokens: int, query_total: int, caller: str) -> None:
+        nonlocal charged_tokens
+        if new_tokens <= 0:
+            return
+        with charge_lock:
+            result = usage_limit_repository.add_usage(
+                user_id=quota_user_id,
+                tokens=new_tokens,
+                company_id=company_id,
+                provider=config.LLM_PROVIDER,
+                model=os.getenv("PDF_WORKFLOW_MODEL", config.LLM_MODEL),
+                request_id=request_id,
+                actor_user_id=actor_user_id,
+            )
+            if result.get("recorded"):
+                charged_tokens += new_tokens
+            else:
+                print(
+                    "Workflow LLM usage tracking warning: "
+                    f"{caller} consumed {new_tokens} tokens but the quota "
+                    "row was not updated.",
+                    flush=True,
+                )
+
+    set_query_charge_callback(charge)
+
+    def finalize() -> None:
+        nonlocal charged_tokens
+        with charge_lock:
+            total_tokens = get_query_token_data().get("total_tokens", 0)
+            outstanding = max(0, total_tokens - charged_tokens)
+            if outstanding:
+                result = usage_limit_repository.add_usage(
+                    user_id=quota_user_id,
+                    tokens=outstanding,
+                    company_id=company_id,
+                    provider=config.LLM_PROVIDER,
+                    model=os.getenv(
+                        "PDF_WORKFLOW_MODEL",
+                        config.LLM_MODEL,
+                    ),
+                    request_id=request_id,
+                    actor_user_id=actor_user_id,
+                )
+                if result.get("recorded"):
+                    charged_tokens += outstanding
+            print(
+                "Workflow LLM token usage: "
+                f"tracked={total_tokens} stored={charged_tokens}",
+                flush=True,
+            )
+        set_query_charge_callback(None)
+
+    return finalize
+
+
 if __name__ == "__main__":
 
+    _finalize_index_usage = _configure_index_usage_tracking()
     try:
 
         build_index()
@@ -1518,3 +1719,5 @@ if __name__ == "__main__":
     except Exception as e:
 
         print(f"PDF indexing failed: {e}")
+    finally:
+        _finalize_index_usage()
