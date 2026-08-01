@@ -14,6 +14,8 @@ from pipeline.pdf_rag import (
     _hybrid_retrieval_diagnostics,
     _context_doc_limit,
     _document_topic_rank,
+    _document_order_key,
+    _module_level_overview_requested,
     _normalize_answer_contract,
     _normalize_grounded_answer_contract,
     _normalize_markdown_lists,
@@ -589,6 +591,31 @@ def test_broad_form_fields_with_overview_prefer_parent_evidence():
     ) > 0.0
 
 
+def test_module_overview_uses_document_order_within_topic_rank():
+    contract = {"aspects": ["overview"]}
+    overview = _doc("WAREHOUSE LOCATION", "warehouse location", "overview")
+    overview.metadata.update({"page": 74, "chunk_index": 0, "total_chunks": 1})
+    parent_header = _doc("WAREHOUSE LOCATION", "warehouse location", "header")
+    parent_header.metadata.update({"page": 75, "chunk_index": 0, "total_chunks": 4})
+    child_popup = _doc("WAREHOUSE LOCATION", "warehouse location", "header")
+    child_popup.metadata.update({"page": 75, "chunk_index": 1, "total_chunks": 4})
+
+    docs = [child_popup, overview, parent_header]
+    docs.sort(key=lambda doc: (
+        _document_topic_rank(
+            "definition",
+            False,
+            ["field_info"],
+            contract,
+            doc.metadata["topic"],
+        ),
+        _document_order_key(doc),
+    ))
+
+    assert _module_level_overview_requested(contract)
+    assert docs == [overview, parent_header, child_popup]
+
+
 def test_broad_field_contract_adds_parent_overview_without_named_elements():
     promoted = _promote_broad_module_contract(
         {"aspects": ["fields"], "detail_level": "brief"},
@@ -1026,6 +1053,46 @@ def test_customer_control_without_form_scope_does_not_select_customer_master():
     ) is None
 
 
+def test_scoped_form_phrase_resolves_module_even_inside_control_label():
+    service = _service_with_docs(
+        _doc("WAREHOUSE LOCATION", "warehouse location", "overview"),
+        _doc("PRODUCT CATEGORY", "product master", "header"),
+    )
+    query = (
+        "what is the use of this add button in the product category form"
+    )
+    requested_entities = [{
+        "name": "Add Product Category button",
+        "entity_type": "button",
+        "evidence": "add product category",
+    }]
+
+    assert service._resolve_explicit_ui_module(
+        query,
+        service.resolve_explicit_module_title(query),
+        requested_entities,
+    ) == "PRODUCT CATEGORY"
+
+
+def test_control_label_without_form_scope_does_not_switch_module():
+    service = _service_with_docs(
+        _doc("WAREHOUSE LOCATION", "warehouse location", "overview"),
+        _doc("PRODUCT CATEGORY", "product master", "header"),
+    )
+    query = "what is the use of add product category button"
+    requested_entities = [{
+        "name": "Add Product Category button",
+        "entity_type": "button",
+        "evidence": "add product category",
+    }]
+
+    assert service._resolve_explicit_ui_module(
+        query,
+        service.resolve_explicit_module_title(query),
+        requested_entities,
+    ) is None
+
+
 def test_customer_form_with_controls_reaches_document_retrieval():
     customer_master = _doc(
         "CUSTOMER MASTER",
@@ -1195,6 +1262,41 @@ def test_precomputed_pdf_turn_accepts_form_alias_outside_requested_controls():
         "relation": "pdf_new",
         "standalone_query": query,
         "force_section": "CUSTOMER MASTER",
+    }
+
+
+def test_precomputed_pdf_turn_accepts_scoped_form_phrase_inside_control_label():
+    service = _service_with_docs(
+        _doc("WAREHOUSE LOCATION", "warehouse location", "overview"),
+        _doc("PRODUCT CATEGORY", "product master", "header"),
+    )
+    query = (
+        "what is the use of this add button in the product category form"
+    )
+    plan = {
+        "planned_query": query,
+        "module": "PRODUCT CATEGORY",
+        "intents": ["field_info"],
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [{
+                "name": "Add Product Category button",
+                "entity_type": "button",
+                "evidence": "add product category",
+            }],
+        },
+    }
+
+    result = service.resolve_precomputed_pdf_turn(
+        query,
+        plan,
+        active_document_title="WAREHOUSE LOCATION",
+    )
+
+    assert result == {
+        "relation": "pdf_new",
+        "standalone_query": query,
+        "force_section": "PRODUCT CATEGORY",
     }
 
 

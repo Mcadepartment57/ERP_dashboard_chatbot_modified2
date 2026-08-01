@@ -649,6 +649,92 @@ def test_ampersand_label_matches_spoken_and_wording():
     }]
 
 
+def test_receipt_labels_are_recovered_without_a_comma_separator():
+    facts = extract_documented_ui_elements(
+        """
+- Document Type: Selects the receipt document classification.
+- Manual Receipt No: Records an external or preprinted receipt number.
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        (
+            "what is the use of document type label and manual receipt no "
+            "label in that related to the receipt form"
+        ),
+        facts,
+    )
+
+    assert [entity["name"] for entity in catalog] == [
+        "Document Type",
+        "Manual Receipt No",
+    ]
+
+
+def test_joined_multiword_label_matches_documented_catalog_alias():
+    facts = extract_documented_ui_elements(
+        "- Add Product: Opens the Add New Product screen."
+    )
+    catalog = requested_entities_from_catalog(
+        "what does this addproduct button do",
+        facts,
+        allow_single_token=True,
+    )
+
+    assert catalog == [{
+        "name": "Add Product",
+        "entity_type": "ui_element",
+        "evidence": "addproduct",
+    }]
+
+
+def test_inline_emphasized_definition_is_recovered_from_pdf_text():
+    facts = extract_documented_ui_elements(
+        (
+            "**bar**, make it easy to filter products. "
+            "**Add Product:** Add a new product entry.\n"
+            "   - **Add Group:** Create and manage product groups.\n"
+            "   - **Edit:** Modify existing product details."
+        )
+    )
+
+    assert [
+        fact["canonical_name"]
+        for fact in facts
+    ] == ["Add Product", "Add Group", "Edit"]
+
+
+def test_definition_extraction_stops_at_metadata_and_section_boundaries():
+    facts = extract_documented_ui_elements(
+        """
+• Search All: Searches across the displayed unit-of-measure records.
+[MODULE: UNIT OF MEASURE | SECTION: LIST | TOPIC: FIELD DESCRIPTION]
+UNIT OF MEASURE - LIST FIELDS AND ROW ACTIONS
+• Edit: Opens the selected unit-of-measure record for modification.
+Add Unit Of Measure
+Image 26:2 - Add Unit of Measure
+"""
+    )
+
+    assert facts == [
+        {
+            "canonical_name": "Search All",
+            "description": (
+                "Searches across the displayed unit-of-measure records."
+            ),
+            "aliases": ["Search All"],
+            "entity_type": "ui_element",
+        },
+        {
+            "canonical_name": "Edit",
+            "description": (
+                "Opens the selected unit-of-measure record for modification."
+            ),
+            "aliases": ["Edit"],
+            "entity_type": "ui_element",
+        },
+    ]
+
+
 def test_catalog_prefers_complete_control_name_over_nested_field_name():
     facts = extract_documented_ui_elements(
         """

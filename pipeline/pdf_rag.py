@@ -157,6 +157,17 @@ _MODULE_TITLE_STOPWORDS = frozenset({
     "from", "in", "on", "to", "me", "please", "want", "need", "erp",
     "documentation", "explanation", "user", "request", "this",
 })
+_MODULE_SCOPE_NOUNS = frozenset({
+    "form",
+    "screen",
+    "page",
+    "module",
+    "window",
+    "view",
+    "list",
+    "report",
+    "summary",
+})
 
 
 def _normalize_title_token(token: str) -> str:
@@ -912,6 +923,38 @@ def _document_topic_rank(
     if topic_hint == "comparison":
         return 0.0 if doc_topic in {"overview", "summary", "general"} else 0.3
     return 0.0 if doc_topic == topic_hint else 0.3
+
+
+def _document_order_key(doc) -> tuple[int, int, int]:
+    metadata = getattr(doc, "metadata", {}) or {}
+    pages = metadata.get("pages") or [metadata.get("page", 0)]
+    try:
+        first_page = min(int(page) for page in pages)
+    except (TypeError, ValueError):
+        first_page = 0
+    try:
+        chunk_index = int(metadata.get("chunk_index", 0))
+    except (TypeError, ValueError):
+        chunk_index = 0
+    try:
+        total_chunks = int(metadata.get("total_chunks", 1))
+    except (TypeError, ValueError):
+        total_chunks = 1
+    return first_page, chunk_index, total_chunks
+
+
+def _module_level_overview_requested(answer_contract: Optional[dict]) -> bool:
+    contract = answer_contract if isinstance(answer_contract, dict) else {}
+    aspects = contract.get("aspects")
+    requested_entities = contract.get("requested_entities")
+    return bool(
+        isinstance(aspects, list)
+        and "overview" in aspects
+        and not (
+            isinstance(requested_entities, list)
+            and requested_entities
+        )
+    )
 
 
 def _context_doc_limit(
@@ -3384,6 +3427,9 @@ class PDFRAGService:
         requested_entities: list[dict],
     ) -> Optional[str]:
         """Resolve a module from query text independent of requested controls."""
+        scoped_module = self._resolve_module_from_scope_phrase(query)
+        if scoped_module:
+            return scoped_module
         if not requested_entities:
             return self.resolve_explicit_module_title(query)
         remaining_query = self._query_without_ui_element_evidence(
@@ -3408,6 +3454,61 @@ class PDFRAGService:
             if len(alias_candidates) == 1
             else None
         )
+
+    def _resolve_module_from_scope_phrase(
+        self,
+        query: str,
+    ) -> Optional[str]:
+        """Resolve '<catalog title> form/screen/page' style current scope."""
+        query_tokens = _module_title_key(query).split()
+        if len(query_tokens) < 2:
+            return None
+
+        candidates: dict[str, tuple[int, str]] = {}
+
+        def phrase_is_scoped(label: str) -> bool:
+            label_tokens = _module_title_key(label).split()
+            if not label_tokens or len(label_tokens) >= len(query_tokens):
+                return False
+            width = len(label_tokens)
+            for start in range(len(query_tokens) - width):
+                if query_tokens[start:start + width] != label_tokens:
+                    continue
+                next_token = query_tokens[start + width]
+                if next_token in _MODULE_SCOPE_NOUNS:
+                    return True
+            return False
+
+        def add_candidate(title: str, label: str) -> None:
+            canonical_title = self._canonical_module_title(title)
+            key = _module_title_key(canonical_title or "")
+            if not key or not phrase_is_scoped(label):
+                return
+            score = len(_module_title_key(label).split())
+            current = candidates.get(key)
+            if current is None or score > current[0]:
+                candidates[key] = (score, canonical_title)
+
+        for title in self._all_module_titles():
+            add_candidate(title, title)
+
+        for alias_map in (
+            self._module_section_aliases(),
+            self._module_navigation_aliases(),
+        ):
+            for alias, titles in alias_map.items():
+                for title in titles:
+                    add_candidate(title, alias)
+
+        if not candidates:
+            return None
+        best_score = max(score for score, _title in candidates.values())
+        best_titles = [
+            title
+            for score, title in candidates.values()
+            if score == best_score
+        ]
+        return best_titles[0] if len(best_titles) == 1 else None
 
     def _resolve_explicit_ui_module(
         self,
@@ -6591,6 +6692,10 @@ class PDFRAGService:
                     doc_topic,
                 )
 
+            module_level_overview = _module_level_overview_requested(
+                answer_contract
+            )
+
             if force_section:
                 # Filter to forced section only
                 docs = [doc for doc, _score in scored_docs
@@ -6598,7 +6703,13 @@ class PDFRAGService:
                 # Soft-rank by topic relevance (never drop docs)
                 if topic_hint and docs:
                     top_faiss = docs[:3]  # safety net: preserve top FAISS results
-                    docs.sort(key=lambda d: _topic_rank(d.metadata.get("topic", "general")))
+                    if module_level_overview:
+                        docs.sort(key=lambda d: (
+                            _topic_rank(d.metadata.get("topic", "general")),
+                            _document_order_key(d),
+                        ))
+                    else:
+                        docs.sort(key=lambda d: _topic_rank(d.metadata.get("topic", "general")))
                     # Merge back top FAISS results if they were pushed out
                     seen = {id(d) for d in docs}
                     for d in top_faiss:
@@ -6630,7 +6741,13 @@ class PDFRAGService:
                 # Soft-rank by topic relevance within best section (never drop docs)
                 if topic_hint and docs:
                     top_faiss = docs[:3]  # safety net: preserve top FAISS results
-                    docs.sort(key=lambda d: _topic_rank(d.metadata.get("topic", "general")))
+                    if module_level_overview:
+                        docs.sort(key=lambda d: (
+                            _topic_rank(d.metadata.get("topic", "general")),
+                            _document_order_key(d),
+                        ))
+                    else:
+                        docs.sort(key=lambda d: _topic_rank(d.metadata.get("topic", "general")))
                     # Merge back top FAISS results if they were pushed out
                     seen = {id(d) for d in docs}
                     for d in top_faiss:

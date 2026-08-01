@@ -170,6 +170,33 @@ def _parse_definition_block(block: str) -> list[dict[str, Any]]:
     }]
 
 
+def _contains_emphasized_definition(value: str) -> bool:
+    return bool(_definition_positions(str(value or "")))
+
+
+def _looks_like_definition_boundary(value: str) -> bool:
+    line = compact_text(value)
+    if not line:
+        return True
+    lowered = line.casefold()
+    if line.startswith("["):
+        return True
+    if lowered.startswith("image "):
+        return True
+    if ":" in line:
+        return False
+    if line.endswith((".", "?", "!")):
+        return False
+    words = line.split()
+    if not (2 <= len(words) <= 8):
+        return False
+    title_like = all(
+        word[:1].isupper() or word.isupper() or not any(ch.isalpha() for ch in word)
+        for word in words
+    )
+    return title_like
+
+
 def _bullet_payload(line: str) -> tuple[bool, str]:
     stripped = str(line or "").lstrip()
     if not stripped:
@@ -274,7 +301,15 @@ def extract_documented_ui_elements(text: str) -> list[dict[str, Any]]:
             flush()
             continue
 
+        if not active_parts and _contains_emphasized_definition(stripped):
+            active_parts = [stripped]
+            flush()
+            continue
+
         if active_parts:
+            if _looks_like_definition_boundary(stripped):
+                flush()
+                continue
             active_parts.append(stripped)
 
     flush()
@@ -612,7 +647,7 @@ def _catalog_alias_evidence(
     while True:
         start = query_key.find(alias_key, search_from)
         if start < 0:
-            return ""
+            break
         end = start + len(alias_key)
         before_is_boundary = start == 0 or query_key[start - 1] == " "
         after_is_boundary = (
@@ -630,6 +665,16 @@ def _catalog_alias_evidence(
                 source_end += 1
             return query[source_start:source_end]
         search_from = start + 1
+
+    alias_tokens = alias_key.split()
+    if len(alias_tokens) < 2:
+        return ""
+
+    joined_alias = "".join(alias_tokens)
+    for token, source_start, source_end in _normalized_token_spans(query):
+        if token == joined_alias:
+            return query[source_start:source_end]
+    return ""
 
 
 def _normalized_token_spans(value: str) -> list[tuple[str, int, int]]:
