@@ -118,6 +118,41 @@ def test_indexer_creates_module_scoped_ui_element_children():
     )
 
 
+def test_indexer_creates_children_from_plain_definition_lines():
+    source = SimpleNamespace(
+        page_content=(
+            "[MODULE: MANUAL INVOICE | SECTION: HEADER | TOPIC: FIELD DESCRIPTION]\n"
+            "Purpose: The module-level purpose is documentation metadata.\n"
+            "Discount With NetTotal: Applies the overall discount against Net Total.\n"
+            "Invoice No: Captures the manual invoice number."
+        ),
+        metadata={
+            "source": "manual.pdf",
+            "type": "text",
+            "page": 210,
+            "pages": [210],
+            "module_title": "MANUAL INVOICE",
+            "section": "manual invoice",
+            "subsection": "manual invoice - header",
+            "topic": "header",
+            "parent_id": "manual-invoice-parent",
+            "chunk_id": "manual-invoice-parent:0",
+        },
+    )
+
+    children = build_ui_element_documents([source])
+
+    assert [child.metadata["entity_name"] for child in children] == [
+        "Discount With NetTotal",
+        "Invoice No",
+    ]
+    assert all(
+        child.metadata["module_title"] == "MANUAL INVOICE"
+        and child.metadata["knowledge_unit"] == "ui_element"
+        for child in children
+    )
+
+
 def test_module_marker_splits_previous_page_tail_from_new_module():
     text = (
         "PREVIOUS REPORT - Step 8: Review totals.\n\n"

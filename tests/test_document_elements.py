@@ -1010,3 +1010,29 @@ def test_discount_net_total_does_not_match_g_total_toggle():
     )
 
     assert [entity["name"] for entity in catalog] == ["Discount With Net Total"]
+
+
+def test_plain_definition_lines_recover_discount_nettotal_toggle():
+    facts = extract_documented_ui_elements(
+        """
+[MODULE: MANUAL INVOICE | SECTION: HEADER | TOPIC: FIELD DESCRIPTION]
+MANUAL INVOICE - HEADER SECTION
+Purpose: The Manual Invoice module is used to create invoices manually.
+Discount With G.Total: Toggle button state that applies or recalculates the overall discount against Gross Total.
+Discount With Gross Total: Same discount toggle as Discount With G.Total; applies or recalculates the overall discount against Gross Total.
+Discount With NetTotal: Toggle button state shown after switching the discount basis to Net Total; applies or recalculates the overall discount against Net Total.
+Discount With Net Total: Same discount toggle as Discount With NetTotal; applies or recalculates the overall discount against Net Total.
+Invoice No: Unique identifier for the invoice.
+"""
+    )
+
+    assert "Purpose" not in [fact["canonical_name"] for fact in facts]
+    catalog = requested_entities_from_catalog(
+        "what is the use of discount with nettotal button",
+        facts,
+        allow_single_token=True,
+    )
+
+    assert [entity["name"] for entity in catalog] == [
+        "Discount With Net Total",
+    ]

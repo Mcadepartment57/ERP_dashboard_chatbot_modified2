@@ -86,6 +86,15 @@ _LAYOUT_QUALIFIER_TOKENS = frozenset({
     "grid",
     "section",
 })
+_DOCUMENT_META_LABELS = frozenset({
+    "overview",
+    "purpose",
+    "related module",
+    "related modules",
+    "topic",
+    "section",
+    "module",
+})
 
 
 def compact_text(value: Any) -> str:
@@ -215,7 +224,11 @@ def _parse_definition_block(block: str) -> list[dict[str, Any]]:
             description = _strip_markdown(
                 text[description_start:description_end]
             )
-            if _reasonable_label(label) and description:
+            if (
+                _reasonable_label(label)
+                and element_name_key(label) not in _DOCUMENT_META_LABELS
+                and description
+            ):
                 definitions.append({
                     "canonical_name": _strip_markdown(label),
                     "description": description,
@@ -228,6 +241,8 @@ def _parse_definition_block(block: str) -> list[dict[str, Any]]:
     label = text[:separator]
     description = _strip_markdown(text[separator + 1:])
     if not _reasonable_label(label) or not description:
+        return []
+    if element_name_key(label) in _DOCUMENT_META_LABELS:
         return []
     return [{
         "canonical_name": _strip_markdown(label),
@@ -367,6 +382,11 @@ def extract_documented_ui_elements(text: str) -> list[dict[str, Any]]:
             continue
 
         if not active_parts and _contains_emphasized_definition(stripped):
+            active_parts = [stripped]
+            flush()
+            continue
+
+        if not active_parts and _parse_definition_block(stripped):
             active_parts = [stripped]
             flush()
             continue
