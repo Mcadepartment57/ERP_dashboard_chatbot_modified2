@@ -8,6 +8,7 @@ from pipeline.pdf_rag import (
     _clean_pdf_answer,
     _deduplicate_image_docs,
     _deduplicate_ui_element_answer,
+    _drop_module_title_requested_entities_for_overview,
     _image_matches_module,
     _ground_visual_support,
     _ground_answer_contract,
@@ -30,8 +31,10 @@ from pipeline.pdf_rag import (
     _screen_navigation_requested,
     _workflow_ui_controls,
     _workflow_ui_controls_from_context,
+    _topic_hint_for_answer_scope,
     _merge_workflow_route,
     _merge_scored_evidence,
+    _module_overview_ui_element_context,
     _semantic_repetition_pairs,
 )
 from pipeline.workflow_metadata import serialize_workflow_routes, workflow_route_id
@@ -42,6 +45,23 @@ def _doc(title: str, section: str, topic: str = "summary"):
     return SimpleNamespace(
         page_content=f"[MODULE: {title} | SECTION: OVERVIEW | TOPIC: {topic}]",
         metadata={"section": section, "topic": topic, "type": "text"},
+    )
+
+
+def _ui_doc(name: str, description: str, topic: str = "header", page: int = 1):
+    return SimpleNamespace(
+        page_content=f"UI element: {name}\nDocumented purpose: {description}",
+        metadata={
+            "section": "manual invoice",
+            "topic": topic,
+            "type": "text",
+            "knowledge_unit": "ui_element",
+            "entity_name": name,
+            "entity_description": description,
+            "page": page,
+            "chunk_index": 0,
+            "total_chunks": 1,
+        },
     )
 
 
@@ -591,6 +611,46 @@ def test_broad_form_fields_with_overview_prefer_parent_evidence():
     ) > 0.0
 
 
+def test_broad_form_details_drop_module_title_as_requested_field():
+    contract = {
+        "aspects": ["fields"],
+        "requested_entities": [{
+            "name": "Product Type",
+            "entity_type": "field",
+            "evidence": "product type",
+        }],
+    }
+
+    updated = _drop_module_title_requested_entities_for_overview(
+        contract,
+        "give me details about the product type form",
+        "PRODUCT TYPE",
+    )
+
+    assert updated["aspects"] == ["fields", "overview"]
+    assert "requested_entities" not in updated
+    assert _module_level_overview_requested(updated)
+
+
+def test_explicit_field_request_keeps_module_named_field():
+    contract = {
+        "aspects": ["fields"],
+        "requested_entities": [{
+            "name": "Product Type",
+            "entity_type": "field",
+            "evidence": "product type field",
+        }],
+    }
+
+    updated = _drop_module_title_requested_entities_for_overview(
+        contract,
+        "what is the use of product type field in the product type form",
+        "PRODUCT TYPE",
+    )
+
+    assert updated == contract
+
+
 def test_module_overview_uses_document_order_within_topic_rank():
     contract = {"aspects": ["overview"]}
     overview = _doc("WAREHOUSE LOCATION", "warehouse location", "overview")
@@ -623,6 +683,46 @@ def test_broad_field_contract_adds_parent_overview_without_named_elements():
     )
 
     assert promoted["aspects"] == ["fields", "overview"]
+
+
+def test_module_overview_contract_broadens_definition_topic_hint():
+    contract = {"aspects": ["fields", "overview"]}
+
+    assert _topic_hint_for_answer_scope("definition", contract) == "informational"
+    assert _context_doc_limit(
+        _topic_hint_for_answer_scope("definition", contract),
+        0,
+    ) == _context_doc_limit("informational", 0)
+
+
+def test_module_overview_catalog_context_includes_representative_elements():
+    context = _module_overview_ui_element_context([
+        _ui_doc("Save", "Saves the manual invoice record.", page=2),
+        _ui_doc("Save", "Saves the manual invoice record.", page=3),
+        _ui_doc("Save & Print", "Saves and prints the manual invoice.", page=2),
+        _ui_doc("Distribution", "Opens distribution details.", page=2),
+        _ui_doc("Invoice No", "Captures the manual invoice number.", page=3),
+        _ui_doc("Net Total", "Displays the final invoice amount.", topic="footer", page=5),
+    ])
+
+    assert "Save: Saves the manual invoice record." in context
+    assert context.count("Save:") == 1
+    assert "Distribution: Opens distribution details." in context
+    assert "Invoice No: Captures the manual invoice number." in context
+    assert "Net Total: Displays the final invoice amount." in context
+
+
+def test_specific_field_contract_keeps_definition_topic_hint():
+    contract = {
+        "aspects": ["fields"],
+        "requested_entities": [{
+            "name": "Manual Receipt No",
+            "entity_type": "field",
+            "evidence": "manual receipt no",
+        }],
+    }
+
+    assert _topic_hint_for_answer_scope("definition", contract) == "definition"
 
 
 def test_specific_field_contract_does_not_expand_to_form_overview():

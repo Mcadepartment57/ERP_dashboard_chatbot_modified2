@@ -58,6 +58,7 @@ def test_typed_document_labels_expose_suffix_free_source_aliases():
 - **Show Type toggle:** Shows or hides item type details.
 - **Create Receipt toggle:** Enables receipt creation.
 - **Round Off checkbox:** Applies the final rounding adjustment.
+- **CESS Amount column:** Shows the calculated CESS value.
 """
     )
 
@@ -67,6 +68,81 @@ def test_typed_document_labels_expose_suffix_free_source_aliases():
         "Create Receipt",
     ]
     assert facts[2]["aliases"] == ["Round Off checkbox", "Round Off"]
+    assert facts[3]["aliases"] == ["CESS Amount column", "CESS Amount"]
+
+
+def test_requested_column_role_matches_documented_visible_label():
+    assert ui_element_name_score("cess amount column", ["CESS Amount"]) == 1.0
+    assert ui_element_identity_compatible(
+        "cess amount column",
+        ["CESS Amount"],
+    )
+
+
+def test_bare_column_qualifier_is_not_treated_as_requested_field():
+    entities = normalize_requested_entities(
+        [
+            {
+                "name": "template id",
+                "entity_type": "field",
+                "evidence": "template id",
+            },
+            {
+                "name": "template name",
+                "entity_type": "field",
+                "evidence": "template name",
+            },
+            {
+                "name": "document type",
+                "entity_type": "field",
+                "evidence": "document type",
+            },
+            {
+                "name": "action",
+                "entity_type": "column",
+                "evidence": "action",
+            },
+            {
+                "name": "duplicate template",
+                "entity_type": "column",
+                "evidence": "duplicate template",
+            },
+            {
+                "name": "column",
+                "entity_type": "column",
+                "evidence": "column",
+            },
+        ],
+        (
+            "give me details about the template id template name document "
+            "type action duplicate template column in that"
+        ),
+    )
+
+    assert [entity["name"] for entity in entities] == [
+        "template id",
+        "template name",
+        "document type",
+        "action",
+        "duplicate template",
+    ]
+
+
+def test_column_entity_type_is_preserved_from_planner():
+    entities = normalize_requested_entities(
+        [{
+            "name": "CESS Amount",
+            "entity_type": "column",
+            "evidence": "cess amount column",
+        }],
+        "what is the use of cess amount column",
+    )
+
+    assert entities == [{
+        "name": "CESS Amount",
+        "entity_type": "column",
+        "evidence": "cess amount column",
+    }]
 
 
 def test_qualified_document_labels_expose_visible_label_aliases():
@@ -93,6 +169,101 @@ def test_extracts_plain_text_after_a_separate_bullet_marker():
     )
 
     assert facts[0]["canonical_name"] == "GST Enable"
+
+
+def test_extracts_pymupdf_markdown_emphasized_bullets():
+    facts = extract_documented_ui_elements(
+        """
+_- Save button: Saves the sales commission record._
+_- Save & Print button: Saves and prints the sales commission record._
+_- Distribution button: Opens distribution details for the sales commission entry._
+_- Commission No: Captures or displays the sales commission document number._
+_- Received Amount: Displays the received payment amount against the invoice._
+_- Commission (%): Captures or displays the commission percentage._
+_- Commission: Displays the calculated commission amount for the line._
+"""
+    )
+
+    assert [fact["canonical_name"] for fact in facts] == [
+        "Save button",
+        "Save & Print button",
+        "Distribution button",
+        "Commission No",
+        "Received Amount",
+        "Commission (%)",
+        "Commission",
+    ]
+
+
+def test_sales_commission_no_comma_query_recovers_catalog_entities():
+    facts = extract_documented_ui_elements(
+        """
+_- Save button: Saves the sales commission record._
+_- Save & Print button: Saves and prints the sales commission record._
+_- Distribution button: Opens distribution details for the sales commission entry._
+_- Commission No: Captures or displays the sales commission document number._
+_- Received Amount: Displays the received payment amount against the invoice._
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        (
+            "give me the details about these fields in the sales commission "
+            "form save save and print distribution and commission no and in "
+            "the table received amount column"
+        ),
+        facts,
+        allow_single_token=True,
+    )
+
+    assert [entity["name"] for entity in catalog] == [
+        "Save",
+        "Save & Print",
+        "Distribution",
+        "Commission No",
+        "Received Amount",
+    ]
+
+
+def test_sales_commission_commission_columns_tolerate_typo():
+    facts = extract_documented_ui_elements(
+        """
+_- Commission (%): Captures or displays the commission percentage._
+_- Commission: Displays the calculated commission amount for the line._
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        "what about the commission % and commision columns in that",
+        facts,
+        allow_single_token=True,
+    )
+
+    assert [entity["name"] for entity in catalog] == [
+        "Commission (%)",
+        "Commission",
+    ]
+    assert ui_element_name_score("commision", ["Commission"]) >= 0.90
+    assert ui_element_identity_compatible("commision", ["Commission"])
+
+
+def test_redundant_layout_qualified_footer_fact_is_not_exposed():
+    facts = extract_documented_ui_elements(
+        """
+- Total Commission: Displays the total commission amount.
+- Total Commission footer: Displays the final payable commission total.
+"""
+    )
+
+    assert [fact["canonical_name"] for fact in facts] == ["Total Commission"]
+
+
+def test_layout_qualified_fact_is_kept_without_visible_base_label():
+    facts = extract_documented_ui_elements(
+        "- Aging bucket footer totals: Displays consolidated aging buckets."
+    )
+
+    assert [fact["canonical_name"] for fact in facts] == [
+        "Aging bucket footer totals",
+    ]
 
 
 def test_requested_entity_plan_requires_exact_current_query_evidence():
@@ -670,6 +841,54 @@ def test_receipt_labels_are_recovered_without_a_comma_separator():
     ]
 
 
+def test_catalog_does_not_recover_field_from_named_form_scope():
+    facts = extract_documented_ui_elements(
+        """
+- Code: Opens product or service selection lookup.
+- Description: Captures or displays the line item description.
+- GST Amount: Displays GST amount for the line item.
+- Credit No: Captures or displays the manual credit note number.
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        (
+            "so waht is this column headers displays code description "
+            "gst amount in the manual credit note form"
+        ),
+        facts,
+        allow_single_token=True,
+    )
+
+    assert [entity["name"] for entity in catalog] == [
+        "Code",
+        "Description",
+        "GST Amount",
+    ]
+
+
+def test_planner_entities_do_not_use_named_form_scope_as_evidence():
+    entities = normalize_requested_entities(
+        [
+            {
+                "name": "Code",
+                "entity_type": "column",
+                "evidence": "code",
+            },
+            {
+                "name": "Credit No",
+                "entity_type": "field",
+                "evidence": "credit",
+            },
+        ],
+        (
+            "so waht is this column headers displays code description "
+            "gst amount in the manual credit note form"
+        ),
+    )
+
+    assert [entity["name"] for entity in entities] == ["Code"]
+
+
 def test_joined_multiword_label_matches_documented_catalog_alias():
     facts = extract_documented_ui_elements(
         "- Add Product: Opens the Add New Product screen."
@@ -752,3 +971,42 @@ def test_catalog_prefers_complete_control_name_over_nested_field_name():
         "entity_type": "ui_element",
         "evidence": "discount with gross total",
     }]
+
+
+def test_discount_g_total_abbreviation_does_not_match_net_total_toggle():
+    facts = extract_documented_ui_elements(
+        """
+- Discount With G.Total: Applies the overall discount against Gross Total.
+- Discount With Gross Total: Same as Discount With G.Total.
+- Discount With NetTotal: Applies the overall discount against Net Total.
+- Discount With Net Total: Same as Discount With NetTotal.
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        "what is this discount with g.total button do",
+        facts,
+        allow_single_token=True,
+    )
+
+    assert [entity["name"] for entity in catalog] == [
+        "Discount With G.Total",
+        "Discount With Gross Total",
+    ]
+
+
+def test_discount_net_total_does_not_match_g_total_toggle():
+    facts = extract_documented_ui_elements(
+        """
+- Discount With G.Total: Applies the overall discount against Gross Total.
+- Discount With Gross Total: Same as Discount With G.Total.
+- Discount With NetTotal: Applies the overall discount against Net Total.
+- Discount With Net Total: Same as Discount With NetTotal.
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        "what is this discount with net total button do",
+        facts,
+        allow_single_token=True,
+    )
+
+    assert [entity["name"] for entity in catalog] == ["Discount With Net Total"]

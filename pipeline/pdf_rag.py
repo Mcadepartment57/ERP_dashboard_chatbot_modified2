@@ -168,6 +168,33 @@ _MODULE_SCOPE_NOUNS = frozenset({
     "report",
     "summary",
 })
+_BROAD_FORM_DETAIL_TERMS = frozenset({
+    "detail",
+    "details",
+    "explain",
+    "explanation",
+    "about",
+    "overview",
+    "purpose",
+})
+_EXPLICIT_UI_ELEMENT_TERMS = frozenset({
+    "field",
+    "fields",
+    "label",
+    "labels",
+    "button",
+    "buttons",
+    "icon",
+    "icons",
+    "toggle",
+    "toggles",
+    "checkbox",
+    "checkboxes",
+    "tab",
+    "tabs",
+    "column",
+    "columns",
+})
 
 
 def _normalize_title_token(token: str) -> str:
@@ -185,6 +212,70 @@ def _title_tokens(text: str) -> set[str]:
         for tok in re.findall(r"[a-zA-Z0-9]+", text or "")
         if len(tok) > 1 and tok.lower() not in _MODULE_TITLE_STOPWORDS
     }
+
+
+def _broad_module_request_mentions_title_as_scope(
+    query: str,
+    module_title: str,
+) -> bool:
+    """Detect form-level details where the title is scope, not a UI field."""
+    query_tokens = [
+        _normalize_title_token(token)
+        for token in re.findall(r"[a-zA-Z0-9]+", query or "")
+    ]
+    title_tokens = [
+        _normalize_title_token(token)
+        for token in re.findall(r"[a-zA-Z0-9]+", module_title or "")
+    ]
+    if not query_tokens or not title_tokens:
+        return False
+
+    has_scope_noun = any(token in _MODULE_SCOPE_NOUNS for token in query_tokens)
+    has_broad_term = any(token in _BROAD_FORM_DETAIL_TERMS for token in query_tokens)
+    has_ui_element_term = any(token in _EXPLICIT_UI_ELEMENT_TERMS for token in query_tokens)
+    if not (has_scope_noun and has_broad_term) or has_ui_element_term:
+        return False
+
+    for index in range(0, len(query_tokens) - len(title_tokens) + 1):
+        if query_tokens[index:index + len(title_tokens)] != title_tokens:
+            continue
+        following = query_tokens[index + len(title_tokens):index + len(title_tokens) + 2]
+        if any(token in _MODULE_SCOPE_NOUNS for token in following):
+            return True
+    return False
+
+
+def _drop_module_title_requested_entities_for_overview(
+    contract: dict,
+    query: str,
+    module_title: Optional[str],
+) -> dict:
+    """Treat requested entity equal to the resolved form title as overview scope."""
+    if not module_title or not isinstance(contract, dict):
+        return contract
+    requested_entities = contract.get("requested_entities")
+    if not isinstance(requested_entities, list) or not requested_entities:
+        return contract
+    module_key = element_name_key(module_title)
+    remaining = [
+        entity
+        for entity in requested_entities
+        if element_name_key((entity or {}).get("name")) != module_key
+    ]
+    if len(remaining) == len(requested_entities):
+        return contract
+    if remaining:
+        updated = dict(contract)
+        updated["requested_entities"] = remaining
+        return updated
+    if not _broad_module_request_mentions_title_as_scope(query, module_title):
+        return contract
+    updated = {
+        key: value
+        for key, value in contract.items()
+        if key != "requested_entities"
+    }
+    return _extend_answer_contract(updated, "overview")
 
 
 def _module_title_key(title: str) -> str:
@@ -976,6 +1067,62 @@ def _context_doc_limit(
         )
         limit = max(limit, MAX_CONTEXT_DOCS, evidence_limit)
     return limit
+
+
+def _module_overview_ui_element_context(
+    catalog: list,
+    *,
+    limit: int = 24,
+) -> str:
+    """Render a compact module catalog block for broad form-overview answers."""
+    selected_lines = []
+    seen_names = set()
+
+    def sort_key(doc) -> tuple:
+        metadata = getattr(doc, "metadata", {}) or {}
+        return (
+            _document_order_key(doc),
+            str(metadata.get("topic") or ""),
+            str(metadata.get("entity_name") or "").casefold(),
+        )
+
+    for doc in sorted(catalog or [], key=sort_key):
+        metadata = getattr(doc, "metadata", {}) or {}
+        name = compact_text(metadata.get("entity_name"))
+        description = compact_text(metadata.get("entity_description"))
+        name_key = element_name_key(name)
+        if not name or not description or not name_key or name_key in seen_names:
+            continue
+        seen_names.add(name_key)
+        selected_lines.append(f"- {name}: {description}")
+        if len(selected_lines) >= max(1, int(limit)):
+            break
+
+    if not selected_lines:
+        return ""
+    return (
+        "DOCUMENTED UI ELEMENTS FOR SELECTED FORM "
+        "(trusted module catalog):\n"
+        + "\n".join(selected_lines)
+    )
+
+
+def _topic_hint_for_answer_scope(
+    topic_hint: Optional[str],
+    answer_contract: Optional[dict],
+) -> Optional[str]:
+    """Align retrieval breadth with the grounded answer scope.
+
+    Broad form questions such as "what is the use of unit of measure form"
+    can be classified as field_info because of the "what is/use" phrasing.
+    Once the contract is grounded as a module overview, keep the retrieval
+    topic broad so parent chunks and sibling chunks remain available.
+    """
+    if topic_hint == "definition" and _module_level_overview_requested(
+        answer_contract
+    ):
+        return "informational"
+    return topic_hint
 
 
 def _extend_answer_contract(contract: dict, *aspects: str) -> dict:
@@ -6461,6 +6608,12 @@ class PDFRAGService:
                 or resolved_module_title
                 or forced_module_title
             )
+            catalog = []
+            answer_contract = _drop_module_title_requested_entities_for_overview(
+                answer_contract,
+                user_query,
+                ui_element_module,
+            )
             if "field_info" in resolved_intents and ui_element_module:
                 catalog = self._module_ui_element_catalog(
                     ui_element_module
@@ -6486,6 +6639,19 @@ class PDFRAGService:
                         requested_entities,
                         catalog_entities,
                         limit=PDF_UI_ELEMENT_MAX_REQUESTED,
+                    )
+                    answer_contract = {
+                        **answer_contract,
+                        "requested_entities": requested_entities,
+                    }
+                    answer_contract = _drop_module_title_requested_entities_for_overview(
+                        answer_contract,
+                        user_query,
+                        ui_element_module,
+                    )
+                    requested_entities = answer_contract.get(
+                        "requested_entities",
+                        [],
                     )
 
                 if requested_entities:
@@ -6552,6 +6718,19 @@ class PDFRAGService:
                         "parent overview module='%s'",
                         ui_element_module,
                     )
+
+            scoped_topic_hint = _topic_hint_for_answer_scope(
+                topic_hint,
+                answer_contract,
+            )
+            if scoped_topic_hint != topic_hint:
+                log.info(
+                    "PDF RAG: topic scope adjusted from %s to %s for "
+                    "module-level overview",
+                    topic_hint,
+                    scoped_topic_hint,
+                )
+                topic_hint = scoped_topic_hint
 
             # Adaptive token budgets per query type
             if topic_hint in ("guide", "procedure", "composite"):
@@ -6977,6 +7156,22 @@ class PDFRAGService:
             ]
 
             context_text = "\n\n".join(context_parts)
+            if module_level_overview and catalog:
+                overview_catalog_context = _module_overview_ui_element_context(
+                    catalog
+                )
+                if overview_catalog_context:
+                    if context_text:
+                        context_text += "\n\n" + overview_catalog_context
+                    else:
+                        context_text = overview_catalog_context
+                    compressed_tokens += count_tokens(overview_catalog_context)
+                    log.info(
+                        "PDF RAG: added module overview UI catalog context "
+                        "module='%s' tokens=%d",
+                        ui_element_module,
+                        count_tokens(overview_catalog_context),
+                    )
             ui_element_coverage_text = ""
             if ui_element_coverage:
                 coverage_lines = []
@@ -7024,7 +7219,8 @@ class PDFRAGService:
                 prompt_rules = (
                     "- Describe what the user will see or find. Do NOT give step-by-step instructions.\n"
                     "- Mention the screen/module, fields, columns, or purpose only when the response contract requests that aspect.\n"
-                    "- Keep the answer concise (2-4 sentences).\n"
+                    "- For a form-level details request, include a compact overview plus the main documented buttons, fields, sections, columns, and totals needed to understand the form.\n"
+                    "- Keep the answer concise, but do not stop after only one or two controls when more main form elements are supported by the evidence.\n"
                     "- Use exact terminology from the documentation.\n"
                 )
             elif topic_hint == "definition":

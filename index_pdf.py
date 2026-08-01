@@ -1,7 +1,7 @@
 """
 Offline PDF indexing script.
 
-Extracts text + images from MB-SalesModule.pdf, generates BLIP captions for images,
+Extracts text from MB-SalesModule.pdf, optionally enriches PDF images,
 detects ERP module sections automatically, chunks text, builds a FAISS index,
 and saves it to pdf_storage/faiss_index/.
 
@@ -28,9 +28,6 @@ _DYNAMIC_HEADING_RE = re.compile(
     r'^[A-Z][A-Z\s\/\-]{4,}'
     r'(?:REPORT|SUMMARY|MASTER|INVOICE|NOTE|VOUCHER|ORDER|LIST|REGISTER|LEDGER|STATEMENT|AGING|ANALYSIS|ENTRY|TRANSFER|ADJUSTMENT)\s*$'
 )
-from PIL import Image
-from transformers import BlipProcessor, BlipForConditionalGeneration
-
 from langchain_community.vectorstores import FAISS
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain.docstore.document import Document as LangChainDocument
@@ -81,6 +78,13 @@ IMAGE_STORAGE_DIR = _project_relative_path("PDF_IMAGES_DIR", os.path.join("Image
 FAISS_STORAGE_DIR = os.path.join("pdf_storage", "faiss_index")
 
 EMBEDDING_MODEL = "BAAI/bge-base-en-v1.5"
+
+
+def _env_flag(name: str, default: str = "false") -> bool:
+    return os.getenv(name, default).lower() not in {"0", "false", "no", "off"}
+
+
+INDEX_IMAGES = _env_flag("PDF_INDEX_IMAGES", "false")
 ENABLE_IMAGE_CAPTIONS = os.getenv("PDF_ENABLE_IMAGE_CAPTIONS", "true").lower() not in {"0", "false", "no", "off"}
 REUSE_IMAGE_CAPTIONS = os.getenv("PDF_REUSE_IMAGE_CAPTIONS", "true").lower() not in {"0", "false", "no", "off"}
 SEMANTIC_WORKFLOW_EXTRACTION = os.getenv("PDF_SEMANTIC_WORKFLOW_EXTRACTION", "false").lower() not in {"0", "false", "no", "off"}
@@ -108,7 +112,8 @@ LARGE_SECTION_CHUNK_SIZE = 1500
 LARGE_SECTION_CHUNK_OVERLAP = 200
 MAX_SINGLE_CHUNK_SIZE = 2000  # sections smaller than this stay as one chunk
 
-os.makedirs(IMAGE_STORAGE_DIR, exist_ok=True)
+if INDEX_IMAGES:
+    os.makedirs(IMAGE_STORAGE_DIR, exist_ok=True)
 
 os.makedirs(os.path.dirname(FAISS_STORAGE_DIR), exist_ok=True)
 
@@ -1121,8 +1126,14 @@ def extract_text_and_images(pdf_path: str):
     processor = None
     model = None
     caption_model_attempted = False
-    existing_captions = _load_existing_image_captions()
-    if existing_captions:
+    existing_captions = (
+        _load_existing_image_captions()
+        if INDEX_IMAGES and REUSE_IMAGE_CAPTIONS
+        else {}
+    )
+    if not INDEX_IMAGES:
+        print("PDF image indexing disabled (PDF_INDEX_IMAGES=false)")
+    elif existing_captions:
         print(f"Reusing captions from the existing index ({len(existing_captions) // 2} images)")
     elif not ENABLE_IMAGE_CAPTIONS:
         print("BLIP image captioning disabled; images will still be extracted with page context")
@@ -1215,6 +1226,11 @@ def extract_text_and_images(pdf_path: str):
         # Process Images
         # -------------------------
 
+        if not INDEX_IMAGES:
+            continue
+
+        from PIL import Image
+
         image_list = page.get_images(full=True)
 
         print(f"Images found: {len(image_list)}")
@@ -1287,6 +1303,7 @@ def extract_text_and_images(pdf_path: str):
                         caption_model_attempted = True
                         print("Loading BLIP image captioning model for new images...")
                         try:
+                            from transformers import BlipForConditionalGeneration, BlipProcessor
                             processor = BlipProcessor.from_pretrained(
                                 "Salesforce/blip-image-captioning-base", local_files_only=True,
                             )
@@ -1567,7 +1584,10 @@ def build_index():
     print(f"Step-aware splits: {step_split_count} sections")
 
     element_docs = build_ui_element_documents(final_docs)
-    split_docs = final_docs + element_docs + image_docs
+    if INDEX_IMAGES:
+        split_docs = final_docs + element_docs + image_docs
+    else:
+        split_docs = final_docs + element_docs
 
     print(f"Total chunks after section-aware splitting: {len(split_docs)}")
 

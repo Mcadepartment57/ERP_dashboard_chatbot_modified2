@@ -22,6 +22,9 @@ _VALID_ENTITY_TYPES = frozenset({
     "tab",
     "icon",
     "checkbox",
+    "column",
+    "filter",
+    "label",
     "ui_element",
     "unknown",
 })
@@ -40,6 +43,49 @@ _ACTION_UI_LABEL_TYPES = frozenset({
     "link",
     "option",
 })
+_ROLE_ONLY_REQUEST_TERMS = frozenset({
+    "button",
+    "buttons",
+    "checkbox",
+    "checkboxes",
+    "column",
+    "columns",
+    "control",
+    "controls",
+    "field",
+    "fields",
+    "filter",
+    "filters",
+    "icon",
+    "icons",
+    "label",
+    "labels",
+    "tab",
+    "tabs",
+    "toggle",
+    "toggles",
+})
+_SCOPE_NOUNS = frozenset({
+    "form",
+    "forms",
+    "module",
+    "modules",
+    "screen",
+    "screens",
+    "page",
+    "pages",
+    "report",
+    "reports",
+    "summary",
+    "summaries",
+})
+_LAYOUT_QUALIFIER_TOKENS = frozenset({
+    "footer",
+    "header",
+    "table",
+    "grid",
+    "section",
+})
 
 
 def compact_text(value: Any) -> str:
@@ -51,6 +97,7 @@ def element_name_key(value: Any) -> str:
     """Return a punctuation-insensitive comparison key for a UI label."""
     normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
     normalized = normalized.replace("&", " and ")
+    normalized = normalized.replace("%", " percent ")
     characters = [
         character if character.isalnum() else " "
         for character in normalized
@@ -80,6 +127,24 @@ def _strip_markdown(value: str) -> str:
     for marker in ("**", "__", "`", "#"):
         cleaned = cleaned.replace(marker, "")
     return compact_text(cleaned).strip(" :;-")
+
+
+def _strip_line_emphasis(value: str) -> str:
+    """Remove whole-line Markdown emphasis while preserving bullet markers."""
+    cleaned = str(value or "").strip()
+    changed = True
+    while changed and cleaned:
+        changed = False
+        for marker in ("_", "*"):
+            if (
+                cleaned.startswith(marker)
+                and cleaned.endswith(marker)
+                and not cleaned.startswith(marker * 2)
+                and len(cleaned) >= 2
+            ):
+                cleaned = cleaned[1:-1].strip()
+                changed = True
+    return cleaned
 
 
 def _reasonable_label(value: str) -> bool:
@@ -198,7 +263,7 @@ def _looks_like_definition_boundary(value: str) -> bool:
 
 
 def _bullet_payload(line: str) -> tuple[bool, str]:
-    stripped = str(line or "").lstrip()
+    stripped = _strip_line_emphasis(str(line or "").lstrip())
     if not stripped:
         return False, ""
     for marker in _BULLET_MARKERS:
@@ -282,7 +347,7 @@ def extract_documented_ui_elements(text: str) -> list[dict[str, Any]]:
             })
 
     for raw_line in str(text or "").splitlines():
-        stripped = raw_line.strip()
+        stripped = _strip_line_emphasis(raw_line.strip())
         is_bullet, payload = _bullet_payload(raw_line)
         if is_bullet:
             flush()
@@ -313,7 +378,36 @@ def extract_documented_ui_elements(text: str) -> list[dict[str, Any]]:
             active_parts.append(stripped)
 
     flush()
-    return facts
+    return _drop_redundant_layout_qualified_facts(facts)
+
+
+def _layout_qualifier_base_name(value: str) -> str:
+    words = compact_text(value).split()
+    if len(words) < 2:
+        return ""
+    suffix_key = element_name_key(words[-1])
+    if suffix_key not in _LAYOUT_QUALIFIER_TOKENS:
+        return ""
+    base_name = " ".join(words[:-1]).strip(" :;-")
+    return base_name if _reasonable_label(base_name) else ""
+
+
+def _drop_redundant_layout_qualified_facts(
+    facts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop non-visible layout-qualified duplicates when base label exists."""
+    visible_keys = {
+        element_name_key(fact.get("canonical_name"))
+        for fact in facts
+        if not _layout_qualifier_base_name(fact.get("canonical_name"))
+    }
+    cleaned = []
+    for fact in facts:
+        base_name = _layout_qualifier_base_name(fact.get("canonical_name"))
+        if base_name and element_name_key(base_name) in visible_keys:
+            continue
+        cleaned.append(fact)
+    return cleaned
 
 
 def serialize_element_names(values: Iterable[str]) -> str:
@@ -431,6 +525,7 @@ def normalize_requested_entities(
 
     compact_query = compact_text(query)
     query_key = compact_query.casefold()
+    scope_spans = _scope_phrase_spans(compact_query)
     normalized = []
     seen = set()
     for raw_entity in raw_entities:
@@ -442,6 +537,8 @@ def normalize_requested_entities(
             start = query_key.find(name.casefold())
             evidence = compact_query[start:start + len(name)]
         if not name or not evidence or evidence.casefold() not in query_key:
+            continue
+        if _evidence_is_inside_scope_phrase(compact_query, evidence, scope_spans):
             continue
 
         entity_type = compact_text(
@@ -459,10 +556,33 @@ def normalize_requested_entities(
             "entity_type": entity_type,
             "evidence": evidence,
         })
+    normalized = _drop_role_only_requested_entities(normalized)
     return _prune_overlapping_entity_fragments(
         normalized,
         compact_query,
     )[:max(1, int(limit))]
+
+
+def _drop_role_only_requested_entities(
+    entities: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Drop bare UI-role qualifiers when specific requested labels exist."""
+    if len(entities) < 2:
+        return entities
+
+    specific_entities = [
+        entity
+        for entity in entities
+        if element_name_key(entity.get("name")) not in _ROLE_ONLY_REQUEST_TERMS
+    ]
+    if not specific_entities:
+        return entities
+
+    return [
+        entity
+        for entity in entities
+        if element_name_key(entity.get("name")) not in _ROLE_ONLY_REQUEST_TERMS
+    ]
 
 
 def ui_element_name_score(
@@ -620,6 +740,8 @@ def _normalized_text_with_offsets(value: str) -> tuple[str, list[int]]:
         ).casefold()
         if normalized_source == "&":
             normalized_source = " and "
+        elif normalized_source == "%":
+            normalized_source = " percent "
         for character in normalized_source:
             if character.isalnum():
                 if normalized_characters and pending_space_offset is not None:
@@ -726,6 +848,8 @@ def _catalog_alias_fuzzy_evidence(
     for start in range(len(query_tokens) - token_count + 1):
         window = query_tokens[start:start + token_count]
         window_tokens = [token for token, _source_start, _source_end in window]
+        if not _abbreviation_tokens_are_compatible(alias_tokens, window_tokens):
+            continue
         exact_token_overlap = len(set(alias_tokens) & set(window_tokens))
         if exact_token_overlap < max(1, token_count // 2):
             continue
@@ -741,6 +865,131 @@ def _catalog_alias_fuzzy_evidence(
     return best_evidence, best_score
 
 
+def _abbreviation_tokens_are_compatible(
+    alias_tokens: list[str],
+    query_tokens: list[str],
+) -> bool:
+    """Prevent one-letter abbreviations from fuzzy-matching unrelated words."""
+    if len(alias_tokens) != len(query_tokens):
+        return False
+    for alias_token, query_token in zip(alias_tokens, query_tokens):
+        if len(alias_token) == 1 and len(query_token) > 1:
+            if not query_token.startswith(alias_token):
+                return False
+        if len(query_token) == 1 and len(alias_token) > 1:
+            if not alias_token.startswith(query_token):
+                return False
+    return True
+
+
+def _catalog_alias_single_token_fuzzy_evidence(
+    query: str,
+    alias: str,
+    occupied_spans: Iterable[tuple[int, int]],
+    *,
+    minimum_similarity: float = 0.90,
+) -> tuple[str, float]:
+    """Recover typo-bearing long single-token labels outside matched spans."""
+    alias_tokens = element_name_key(alias).split()
+    if len(alias_tokens) != 1 or len(alias_tokens[0]) < 6:
+        return "", 0.0
+
+    alias_key = alias_tokens[0]
+    occupied = [
+        (start, end)
+        for start, end in occupied_spans
+        if start >= 0 and end >= start
+    ]
+    best_evidence = ""
+    best_score = 0.0
+    for token, source_start, source_end in _normalized_token_spans(query):
+        if token == alias_key:
+            continue
+        if any(
+            source_start < occupied_end and occupied_start < source_end
+            for occupied_start, occupied_end in occupied
+        ):
+            continue
+        if abs(len(token) - len(alias_key)) > 2:
+            continue
+        score = SequenceMatcher(None, alias_key, token).ratio()
+        if score < minimum_similarity or score <= best_score:
+            continue
+        best_evidence = query[source_start:source_end]
+        best_score = score
+    return best_evidence, best_score
+
+
+def _single_token_evidence_is_scope_phrase(query: str, evidence: str) -> bool:
+    """Avoid treating a module-title token as a requested UI element."""
+    evidence_key = element_name_key(evidence)
+    if len(evidence_key.split()) != 1:
+        return False
+    spans = _normalized_token_spans(query)
+    for index, (token, source_start, source_end) in enumerate(spans):
+        if (
+            token == evidence_key
+            and query[source_start:source_end].casefold()
+            == str(evidence or "").casefold()
+        ):
+            following = spans[index + 1][0] if index + 1 < len(spans) else ""
+            if following in _SCOPE_NOUNS:
+                return True
+    return False
+
+
+def _scope_phrase_spans(query: str) -> list[tuple[int, int]]:
+    """Return source spans used as form/report scope rather than entities."""
+    spans = _normalized_token_spans(query)
+    scope_spans = []
+    for index, (token, _source_start, source_end) in enumerate(spans):
+        if token not in _SCOPE_NOUNS:
+            continue
+
+        start_index = index
+        while start_index > 0:
+            previous_token = spans[start_index - 1][0]
+            if previous_token in _SCOPE_NOUNS or previous_token in _ROLE_ONLY_REQUEST_TERMS:
+                break
+            start_index -= 1
+            if start_index > 0 and spans[start_index - 1][0] in {
+                "in",
+                "inside",
+                "on",
+                "of",
+                "the",
+                "this",
+                "that",
+                "related",
+                "from",
+                "for",
+            }:
+                break
+
+        if start_index < index:
+            scope_spans.append((spans[start_index][1], source_end))
+    return scope_spans
+
+
+def _evidence_is_inside_scope_phrase(
+    query: str,
+    evidence: str,
+    scope_spans: Iterable[tuple[int, int]],
+) -> bool:
+    evidence = compact_text(evidence)
+    if not evidence:
+        return False
+    query_key = query.casefold()
+    start = query_key.find(evidence.casefold())
+    if start < 0:
+        return False
+    end = start + len(evidence)
+    return any(
+        scope_start <= start and end <= scope_end
+        for scope_start, scope_end in scope_spans
+    )
+
+
 def requested_entities_from_catalog(
     query: str,
     catalog: Iterable[Mapping[str, Any]],
@@ -750,6 +999,7 @@ def requested_entities_from_catalog(
 ) -> list[dict[str, str]]:
     """Recover source-catalog entity mentions when a planner omits them."""
     compact_query = compact_text(query)
+    scope_spans = _scope_phrase_spans(compact_query)
     matches = []
     seen = set()
     for item in catalog:
@@ -769,11 +1019,23 @@ def requested_entities_from_catalog(
                 compact_query,
                 clean_alias,
             )
+            if evidence and _evidence_is_inside_scope_phrase(
+                compact_query,
+                evidence,
+                scope_spans,
+            ):
+                evidence = ""
             if not evidence:
                 fuzzy_evidence, fuzzy_score = _catalog_alias_fuzzy_evidence(
                     compact_query,
                     clean_alias,
                 )
+                if fuzzy_evidence and _evidence_is_inside_scope_phrase(
+                    compact_query,
+                    fuzzy_evidence,
+                    scope_spans,
+                ):
+                    fuzzy_evidence = ""
                 if (
                     fuzzy_evidence
                     and (
@@ -786,6 +1048,14 @@ def requested_entities_from_catalog(
                         clean_alias,
                         fuzzy_evidence,
                     )
+                continue
+            if (
+                len(alias_key.split()) == 1
+                and _single_token_evidence_is_scope_phrase(
+                    compact_query,
+                    evidence,
+                )
+            ):
                 continue
             identity = element_name_key(clean_alias)
             if identity in seen:
@@ -838,6 +1108,31 @@ def requested_entities_from_catalog(
             ) in positioned
             if start >= 0 and other_start >= 0
         )
+        if nested_in_longer_match and token_count == 1:
+            fuzzy_evidence, _fuzzy_score = _catalog_alias_single_token_fuzzy_evidence(
+                compact_query,
+                match.get("name"),
+                [
+                    (other_start, other_end)
+                    for (
+                        other_start,
+                        other_end,
+                        other_token_count,
+                        _other_match,
+                    ) in positioned
+                    if other_token_count > token_count
+                ],
+            )
+            if fuzzy_evidence:
+                adjusted_match = {
+                    **match,
+                    "evidence": fuzzy_evidence,
+                }
+                selected.append((
+                    query_casefold.find(fuzzy_evidence.casefold()),
+                    adjusted_match,
+                ))
+                continue
         if not nested_in_longer_match:
             selected.append((start, match))
     selected.sort(key=lambda item: item[0])
