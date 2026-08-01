@@ -1036,3 +1036,29 @@ Invoice No: Unique identifier for the invoice.
     assert [entity["name"] for entity in catalog] == [
         "Discount With Net Total",
     ]
+
+
+def test_merge_collapses_spacing_variants_and_ui_suffix_duplicate():
+    query = "what is the use of discount with nettotal button"
+    planned = [{
+        "name": "discount with nettotal button",
+        "entity_type": "button",
+        "evidence": "discount with nettotal button",
+    }]
+    catalog = [
+        {
+            "name": "Discount With Net Total",
+            "entity_type": "ui_element",
+            "evidence": "discount with nettotal",
+        },
+        {
+            "name": "Discount With NetTotal",
+            "entity_type": "ui_element",
+            "evidence": "discount with nettotal button",
+        },
+    ]
+
+    merged = merge_requested_entities(query, planned, catalog)
+
+    assert len(merged) == 1
+    assert merged[0]["name"] == "Discount With NetTotal"

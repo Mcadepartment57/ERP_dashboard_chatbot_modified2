@@ -240,57 +240,6 @@ def _fmt_number(value, col=None) -> str:
     return formatted
 
 
-def humanize_alias(alias: str) -> str:
-    """Convert a SQL alias to a human-readable label.
-
-    Strips common metric suffixes and splits camelCase.
-    e.g. "EnquiriesGeneratedThisWeekNo" → "Enquiries Generated This Week"
-    """
-    for suf in ("No", "Count", "Amount", "Total", "Sum", "Qty", "Num"):
-        if alias.endswith(suf) and len(alias) > len(suf) + 2:
-            alias = alias[: -len(suf)]
-    # split camelCase: "ThisWeek" → "This Week"
-    alias = re.sub(r"([a-z])([A-Z])", r"\1 \2", alias)
-    alias = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", alias)
-    return alias.strip()
-
-
-def _format_scalar_deterministic(row: dict, date_label: str) -> Optional[str]:
-    """Template reply for single-row scalar results — zero LLM calls.
-
-    Covers "how many X" / "total Y" shapes.
-    Returns None when the row shape is unexpected (caller falls through to LLM/template).
-    """
-    if not row:
-        return None
-    items = list(row.items())
-    if len(items) == 1:
-        col, val = items[0]
-        label = humanize_alias(col)
-        formatted = _fmt_value(val, col)
-        if date_label:
-            return f"{date_label}: {label} is {formatted}."
-        return f"{label}: {formatted}."
-    if len(items) == 2:
-        col0, val0 = items[0]
-        col1, val1 = items[1]
-        label = humanize_alias(col1)
-        formatted = _fmt_value(val1, col1)
-        period_str = str(val0).strip() if val0 is not None else humanize_alias(col0)
-        # Convert numeric month value (1–12) to a month name so the reply reads
-        # "January 2026: Total Sales is Rs ..." instead of "1: ..." or "2026: ...".
-        _is_month_col = "month" in col0.lower()
-        if _is_month_col and isinstance(val0, (int, float)) and 1 <= int(val0) <= 12:
-            period_str = _MONTH_NAMES[int(val0)]
-            if date_label:
-                return f"{period_str} {date_label}: {label} is {formatted}."
-            return f"{period_str}: {label} is {formatted}."
-        if date_label:
-            return f"{date_label}: {label} is {formatted}."
-        return f"{period_str}: {label} is {formatted}."
-    return None
-
-
 def _build_no_data_message(
     user_query: str,
     context: Optional[QueryContext] = None,

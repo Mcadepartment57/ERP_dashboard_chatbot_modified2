@@ -131,6 +131,17 @@ def _ui_label_tokens(value: Any) -> list[str]:
     return tokens or original
 
 
+def _ui_label_joined_identity(value: Any) -> str:
+    """Return a spacing-insensitive identity for the same visible label.
+
+    Some UI text is documented or queried with inconsistent word breaks
+    (for example, "NetTotal" and "Net Total"). The normal element key keeps
+    those distinct for matching, while this joined identity is used only for
+    final de-duplication of already-resolved requested entities.
+    """
+    return "".join(_ui_label_tokens(value))
+
+
 def _strip_markdown(value: str) -> str:
     cleaned = str(value or "")
     for marker in ("**", "__", "`", "#"):
@@ -533,6 +544,53 @@ def _prune_overlapping_entity_fragments(
     ]
 
 
+def _dedupe_spacing_variants(
+    entities: list[dict[str, str]],
+    query: str,
+) -> list[dict[str, str]]:
+    """Collapse entities that differ only by word breaks or UI-role suffixes."""
+    selected: list[dict[str, str]] = []
+    selected_scores: dict[str, tuple[int, int, int]] = {}
+    selected_indexes: dict[str, int] = {}
+
+    for index, entity in enumerate(entities):
+        identity = _ui_label_joined_identity(entity.get("name"))
+        if not identity:
+            continue
+        evidence = compact_text(entity.get("evidence"))
+        name_key = element_name_key(entity.get("name"))
+        evidence_key = element_name_key(evidence)
+        name_tokens = element_name_key(entity.get("name")).split()
+        visible_label_score = int(
+            bool(name_tokens)
+            and not _is_generic_ui_label_type(name_tokens[-1])
+        )
+        exact_name_score = int(
+            bool(name_key)
+            and (
+                name_key == evidence_key
+                or evidence_key.startswith(f"{name_key} ")
+            )
+        )
+        score = (
+            exact_name_score,
+            visible_label_score,
+            len(_ui_label_tokens(entity.get("name"))),
+            len(evidence),
+        )
+        previous = selected_scores.get(identity)
+        if previous is None:
+            selected_indexes[identity] = len(selected)
+            selected_scores[identity] = score
+            selected.append(entity)
+            continue
+        if score > previous:
+            selected[selected_indexes[identity]] = entity
+            selected_scores[identity] = score
+
+    return selected
+
+
 def normalize_requested_entities(
     raw_entities: Any,
     query: str,
@@ -577,10 +635,11 @@ def normalize_requested_entities(
             "evidence": evidence,
         })
     normalized = _drop_role_only_requested_entities(normalized)
-    return _prune_overlapping_entity_fragments(
+    pruned = _prune_overlapping_entity_fragments(
         normalized,
         compact_query,
-    )[:max(1, int(limit))]
+    )
+    return _dedupe_spacing_variants(pruned, compact_query)[:max(1, int(limit))]
 
 
 def _drop_role_only_requested_entities(
@@ -1156,13 +1215,14 @@ def requested_entities_from_catalog(
         if not nested_in_longer_match:
             selected.append((start, match))
     selected.sort(key=lambda item: item[0])
-    return _prune_overlapping_entity_fragments(
+    pruned = _prune_overlapping_entity_fragments(
         [
             match
             for _start, match in selected
         ],
         compact_query,
-    )[:max(1, int(limit))]
+    )
+    return _dedupe_spacing_variants(pruned, compact_query)[:max(1, int(limit))]
 
 
 def merge_requested_entities(
@@ -1269,7 +1329,8 @@ def merge_requested_entities(
         deduplicated.append(entity)
         if len(deduplicated) >= max(1, int(limit)):
             break
-    return _prune_overlapping_entity_fragments(
+    pruned = _prune_overlapping_entity_fragments(
         deduplicated,
         compact_query,
-    )[:max(1, int(limit))]
+    )
+    return _dedupe_spacing_variants(pruned, compact_query)[:max(1, int(limit))]
