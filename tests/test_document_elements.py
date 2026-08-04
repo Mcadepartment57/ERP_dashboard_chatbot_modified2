@@ -988,10 +988,27 @@ def test_discount_g_total_abbreviation_does_not_match_net_total_toggle():
         allow_single_token=True,
     )
 
-    assert [entity["name"] for entity in catalog] == [
-        "Discount With G.Total",
-        "Discount With Gross Total",
-    ]
+    assert [entity["name"] for entity in catalog] == ["Discount With G.Total"]
+
+
+def test_catalog_recovery_collapses_same_span_synonyms_to_user_wording():
+    facts = extract_documented_ui_elements(
+        """
+- Discount With G.Total: Applies the overall discount against Gross Total.
+- Discount With Gross Total: Same as Discount With G.Total.
+"""
+    )
+    catalog = requested_entities_from_catalog(
+        "what is the use of discount with g.total button in the quotation form",
+        facts,
+        allow_single_token=True,
+    )
+
+    assert catalog == [{
+        "name": "Discount With G.Total",
+        "entity_type": "ui_element",
+        "evidence": "discount with g.total",
+    }]
 
 
 def test_discount_net_total_does_not_match_g_total_toggle():

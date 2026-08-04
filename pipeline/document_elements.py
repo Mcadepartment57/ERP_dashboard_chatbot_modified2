@@ -591,6 +591,37 @@ def _dedupe_spacing_variants(
     return selected
 
 
+def _dedupe_same_evidence_variants(
+    entities: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Collapse catalog synonyms that matched the same user-written span."""
+    selected: list[dict[str, str]] = []
+    selected_indexes: dict[str, int] = {}
+
+    def score(entity: Mapping[str, str]) -> tuple[float, int]:
+        name_key = element_name_key(entity.get("name"))
+        evidence_key = element_name_key(entity.get("evidence"))
+        if not name_key or not evidence_key:
+            return (0.0, 0)
+        exact = 1.0 if name_key == evidence_key else 0.0
+        similarity = SequenceMatcher(None, name_key, evidence_key).ratio()
+        return (exact + similarity, -len(name_key.split()))
+
+    for entity in entities:
+        evidence_key = element_name_key(entity.get("evidence"))
+        if not evidence_key:
+            selected.append(entity)
+            continue
+        previous_index = selected_indexes.get(evidence_key)
+        if previous_index is None:
+            selected_indexes[evidence_key] = len(selected)
+            selected.append(entity)
+            continue
+        if score(entity) > score(selected[previous_index]):
+            selected[previous_index] = entity
+    return selected
+
+
 def normalize_requested_entities(
     raw_entities: Any,
     query: str,
@@ -639,7 +670,11 @@ def normalize_requested_entities(
         normalized,
         compact_query,
     )
-    return _dedupe_spacing_variants(pruned, compact_query)[:max(1, int(limit))]
+    same_span_deduped = _dedupe_same_evidence_variants(pruned)
+    return _dedupe_spacing_variants(
+        same_span_deduped,
+        compact_query,
+    )[:max(1, int(limit))]
 
 
 def _drop_role_only_requested_entities(
@@ -1222,7 +1257,11 @@ def requested_entities_from_catalog(
         ],
         compact_query,
     )
-    return _dedupe_spacing_variants(pruned, compact_query)[:max(1, int(limit))]
+    same_span_deduped = _dedupe_same_evidence_variants(pruned)
+    return _dedupe_spacing_variants(
+        same_span_deduped,
+        compact_query,
+    )[:max(1, int(limit))]
 
 
 def merge_requested_entities(

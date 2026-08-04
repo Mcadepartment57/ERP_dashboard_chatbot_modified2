@@ -1839,7 +1839,28 @@ def _deduplicate_ui_element_answer(
             if any(f" {alias} " in block_key for alias in aliases)
         }
 
+    def is_alias_only_block(block: str) -> bool:
+        lines = [
+            line.strip()
+            for line in str(block or "").splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            return False
+        for line in lines:
+            line_key = element_name_key(line)
+            if not line_key:
+                return False
+            if not any(line_key in aliases for aliases in aliases_by_entity):
+                return False
+        return True
+
     blocks = str(answer).split("\n\n")
+    alias_only_blocks = [is_alias_only_block(block) for block in blocks]
+    has_substantive_block = any(
+        block.strip() and not alias_only_blocks[index]
+        for index, block in enumerate(blocks)
+    )
     list_coverage = [
         mentioned_entities(block)
         if any(is_list_line(line) for line in block.splitlines())
@@ -1849,6 +1870,8 @@ def _deduplicate_ui_element_answer(
     retained = []
     for index, block in enumerate(blocks):
         if not block.strip():
+            continue
+        if has_substantive_block and alias_only_blocks[index]:
             continue
         if list_coverage[index]:
             retained.append(block)
@@ -3668,6 +3691,44 @@ class PDFRAGService:
             query,
             requested_entities,
         )
+        explicit_canonical = self._canonical_module_title(
+            str(explicit_module_title or "")
+        )
+        if independent_module and explicit_canonical:
+            independent_key = _module_title_key(independent_module)
+            explicit_key = _module_title_key(explicit_canonical)
+            if independent_key and explicit_key and independent_key != explicit_key:
+                remaining_query = self._query_without_ui_element_evidence(
+                    query,
+                    requested_entities,
+                )
+
+                def evidence_strength(title: str) -> tuple:
+                    title_key = _module_title_key(title)
+                    title_tokens = _title_tokens(title)
+                    query_key = _module_title_key(remaining_query)
+                    query_tokens = _title_tokens(remaining_query)
+                    overlap = len(title_tokens & query_tokens)
+                    coverage = overlap / len(title_tokens) if title_tokens else 0.0
+                    exact_phrase = bool(title_key and f" {title_key} " in f" {query_key} ")
+                    phrase_fit = _contiguous_title_similarity(remaining_query, title)
+                    return (
+                        1 if exact_phrase else 0,
+                        round(phrase_fit, 4),
+                        overlap,
+                        round(coverage, 4),
+                    )
+
+                explicit_strength = evidence_strength(explicit_canonical)
+                independent_strength = evidence_strength(independent_module)
+                if explicit_strength >= independent_strength:
+                    log.info(
+                        "PDF RAG: kept validated explicit module '%s' over "
+                        "weaker independent module '%s'",
+                        explicit_canonical,
+                        independent_module,
+                    )
+                    return explicit_canonical
         if independent_module:
             return independent_module
         if self._module_mention_is_confined_to_ui_element(
@@ -3676,9 +3737,7 @@ class PDFRAGService:
             requested_entities,
         ):
             return None
-        return self._canonical_module_title(
-            str(explicit_module_title or "")
-        )
+        return explicit_canonical
 
     def _module_ui_element_vectors(
         self,
@@ -6125,15 +6184,33 @@ class PDFRAGService:
                     and _module_title_key(grounded_ui_module)
                     != _module_title_key(forced_module_title)
                 ):
-                    log.info(
-                        "PDF RAG: independently grounded current module replaced "
-                        "stale active scope '%s' -> '%s' before retrieval",
-                        forced_module_title,
-                        grounded_ui_module,
+                    current_forced_module = (
+                        self._resolve_module_outside_ui_elements(
+                            user_query,
+                            preflight_entities,
+                        )
                     )
-                    forced_module_title = grounded_ui_module
-                    force_section = grounded_ui_module
-                    conversation_context = ""
+                    if (
+                        _module_title_key(current_forced_module or "")
+                        == _module_title_key(forced_module_title)
+                    ):
+                        log.info(
+                            "PDF RAG: kept current-turn grounded forced "
+                            "module '%s' over UI-label module '%s'",
+                            forced_module_title,
+                            grounded_ui_module,
+                        )
+                        explicit_module_title = forced_module_title
+                    else:
+                        log.info(
+                            "PDF RAG: independently grounded current module replaced "
+                            "stale active scope '%s' -> '%s' before retrieval",
+                            forced_module_title,
+                            grounded_ui_module,
+                        )
+                        forced_module_title = grounded_ui_module
+                        force_section = grounded_ui_module
+                        conversation_context = ""
                 if (
                     "field_info" in preflight_intents
                     and preflight_entities
@@ -7275,9 +7352,10 @@ class PDFRAGService:
                     "- Explain every supported element exactly once from its "
                     "selected child evidence. One missing element must not suppress "
                     "answers for supported elements.\n"
-                    "- When one requested label resolves to multiple documented "
-                    "variants, explain each selected variant and distinguish them "
-                    "using only its documented visual qualifier or action.\n"
+                    "- Treat source aliases and wording variants as recognition "
+                    "evidence only; do not list them as extra answer lines. Only "
+                    "separate variants when the evidence shows different visible "
+                    "controls or different actions.\n"
                     "- For an element marked missing, state briefly that no "
                     "supported description is available for that element on the "
                     "selected form. Do not infer its purpose from another module "

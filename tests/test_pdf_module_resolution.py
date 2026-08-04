@@ -1564,6 +1564,83 @@ def test_current_form_scope_replaces_stale_forced_scope_before_retrieval():
     ]
 
 
+def test_current_form_scope_beats_requested_control_module_labels():
+    delivery_note = _doc(
+        "DELIVERY NOTE",
+        "delivery note",
+        "header",
+    )
+    delivery_note.page_content = """
+[Module: DELIVERY NOTE] [Topic: header]
+- **Sales Order:** Copies or links sales order details into the delivery note.
+- **Sales Invoice:** Opens the sales invoice workflow from the delivery note.
+- **Vehicle No:** Captures vehicle details for dispatch tracking.
+- **Order Type:** Selects the order/source type for the delivery note.
+"""
+    service = _service_with_docs(
+        delivery_note,
+        _doc("SALES ORDER", "sales order", "header"),
+        _doc("SALES INVOICE", "sales invoice", "header"),
+    )
+    service._available = True
+    service._workflow_routes = []
+    service._reranker = None
+    search_calls = []
+    service._hybrid_search = lambda query, **_kwargs: (
+        search_calls.append(query) or []
+    )
+    query = (
+        "give me details about the delivery note form and what is the use of "
+        "sales invoice and sales order and vehicle no and order type"
+    )
+    plan = {
+        "planned_query": query,
+        "intents": ["field_info"],
+        "module": "DELIVERY NOTE",
+        "response_contract": {
+            "aspects": ["fields"],
+            "requested_entities": [
+                {
+                    "name": "Sales Invoice",
+                    "entity_type": "button",
+                    "evidence": "sales invoice",
+                },
+                {
+                    "name": "Sales Order",
+                    "entity_type": "button",
+                    "evidence": "sales order",
+                },
+                {
+                    "name": "vehicle no",
+                    "entity_type": "field",
+                    "evidence": "vehicle no",
+                },
+                {
+                    "name": "order type",
+                    "entity_type": "field",
+                    "evidence": "order type",
+                },
+            ],
+        },
+        "_candidate_modules": ["DELIVERY NOTE", "SALES ORDER", "SALES INVOICE"],
+        "_candidate_workflow_ids": [],
+    }
+
+    result = service.query(
+        query,
+        force_section="DELIVERY NOTE",
+        request_plan=plan,
+    )
+
+    assert result["type"] == "pdf"
+    assert search_calls == [
+        (
+            "give me details about the delivery note form and what is the use of "
+            "sales invoice and sales order and vehicle no and order type"
+        )
+    ]
+
+
 def test_precomputed_pdf_turn_accepts_validated_workflow_target_switch():
     service = _service_with_docs(
         _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
@@ -2017,6 +2094,29 @@ def test_ui_element_answer_keeps_non_repeated_introductory_context():
     ]
 
     assert _deduplicate_ui_element_answer(answer, coverage) == answer
+
+
+def test_ui_element_answer_drops_alias_only_tail_block():
+    answer = (
+        "The Discount With Gross Total button applies or recalculates the "
+        "overall discount against the gross total.\n\n"
+        "Discount With Gross Total\n"
+        "Discount With G.Total"
+    )
+    coverage = [{
+        "name": "Discount With G.Total button",
+        "status": "supported",
+        "matched_name": "Discount With Gross Total / Discount With G.Total",
+        "matched_names": [
+            "Discount With Gross Total",
+            "Discount With G.Total",
+        ],
+    }]
+
+    assert _deduplicate_ui_element_answer(answer, coverage) == (
+        "The Discount With Gross Total button applies or recalculates the "
+        "overall discount against the gross total."
+    )
 
 
 def test_resolver_preserves_multiple_answer_intents(monkeypatch):
@@ -2891,6 +2991,44 @@ def test_independent_form_mention_overrides_module_words_inside_controls():
         initial_module,
         requested_entities,
     ) == "SALES INVOICE"
+
+
+def test_validated_module_beats_weaker_generic_scope_alias():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation", "header"),
+        _doc("LEDGER ENQUIRY", "enquiry", "header"),
+    )
+    query = (
+        "what is the use of create quotation and gst enable and "
+        "quotation button in the quotation enquiry form"
+    )
+    requested_entities = [
+        {
+            "name": "create quotation",
+            "entity_type": "button",
+            "evidence": "create quotation",
+        },
+        {
+            "name": "gst enable",
+            "entity_type": "toggle",
+            "evidence": "gst enable",
+        },
+        {
+            "name": "quotation button",
+            "entity_type": "button",
+            "evidence": "quotation button",
+        },
+    ]
+
+    explicit_module = service.resolve_explicit_module_title(query)
+
+    assert explicit_module == "QUOTATION INQUIRY"
+    assert service._resolve_module_from_scope_phrase(query) == "LEDGER ENQUIRY"
+    assert service._resolve_explicit_ui_module(
+        query,
+        explicit_module,
+        requested_entities,
+    ) == "QUOTATION INQUIRY"
 
 
 def test_explicit_form_with_control_names_reaches_document_retrieval():
