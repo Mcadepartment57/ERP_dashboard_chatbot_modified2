@@ -111,7 +111,9 @@ def element_name_key(value: Any) -> str:
         character if character.isalnum() else " "
         for character in normalized
     ]
-    return " ".join("".join(characters).split())
+    tokens = "".join(characters).split()
+    tokens = ["inquiry" if token == "enquiry" else token for token in tokens]
+    return " ".join(tokens)
 
 
 def _is_generic_ui_label_type(token: str) -> bool:
@@ -717,6 +719,12 @@ def ui_element_name_score(
             continue
         if requested_key == candidate_key:
             return 1.0
+        if _same_length_abbreviation_match(
+            requested_tokens,
+            candidate_tokens,
+        ):
+            best = max(best, 0.97)
+            continue
 
         requested_set = set(requested_tokens)
         candidate_set = set(candidate_tokens)
@@ -763,6 +771,11 @@ def ui_element_identity_compatible(
             continue
         if requested_key == candidate_key:
             return True
+        if _same_length_abbreviation_match(
+            requested_tokens,
+            candidate_tokens,
+        ):
+            return True
         if requested_set < candidate_set:
             return True
         if candidate_set < requested_set:
@@ -774,6 +787,37 @@ def ui_element_identity_compatible(
         ).ratio() >= 0.88:
             return True
     return False
+
+
+def _same_length_abbreviation_match(
+    requested_tokens: list[str],
+    candidate_tokens: list[str],
+) -> bool:
+    """Match equal-length labels when one side uses initial abbreviations."""
+    if (
+        not requested_tokens
+        or len(requested_tokens) != len(candidate_tokens)
+    ):
+        return False
+    has_abbreviation = False
+    for requested_token, candidate_token in zip(
+        requested_tokens,
+        candidate_tokens,
+    ):
+        if requested_token == candidate_token:
+            continue
+        if len(requested_token) == 1 and candidate_token.startswith(
+            requested_token
+        ):
+            has_abbreviation = True
+            continue
+        if len(candidate_token) == 1 and requested_token.startswith(
+            candidate_token
+        ):
+            has_abbreviation = True
+            continue
+        return False
+    return has_abbreviation
 
 
 def ui_element_type_affinity(

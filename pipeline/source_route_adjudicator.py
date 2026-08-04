@@ -307,13 +307,10 @@ def _normalize_documentation_plan(
         return None
 
     raw_module = str(raw_plan.get("module") or "").strip()
-    module = _candidate_title(raw_module, module_candidates)
+    grounded_candidate = _candidate_title(grounded_module, module_candidates)
+    module = grounded_candidate or _candidate_title(raw_module, module_candidates)
     if raw_module and raw_module.casefold() != "none" and not module:
-        module = _candidate_title(grounded_module, module_candidates)
-        if not module:
-            return None
-    if not module:
-        module = _candidate_title(grounded_module, module_candidates)
+        return None
 
     raw_intents = raw_plan.get("intents")
     if not isinstance(raw_intents, list):

@@ -96,6 +96,7 @@ def make_knowledge_node(deps: "AgentDependencies"):
                     "choice_input_mode",
                     "free_text",
                 ),
+                "lock_reason": result.get("lock_reason", ""),
             }
             log.info("[Knowledge] PDF RAG returned clarification")
             return {

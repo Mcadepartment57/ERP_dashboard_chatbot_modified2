@@ -1,4 +1,5 @@
 from pipeline.document_elements import (
+    element_name_key,
     extract_documented_ui_elements,
     merge_requested_entities,
     normalize_requested_entities,
@@ -76,6 +77,23 @@ def test_requested_column_role_matches_documented_visible_label():
     assert ui_element_identity_compatible(
         "cess amount column",
         ["CESS Amount"],
+    )
+
+
+def test_element_name_key_normalizes_enquiry_spelling_variant():
+    assert element_name_key("Quotation Enquiry Button") == element_name_key(
+        "Quotation Inquiry Button"
+    )
+
+
+def test_one_letter_abbreviation_matches_documented_ui_label():
+    assert ui_element_name_score(
+        "manual d.note no",
+        ["Manual Delivery Note No"],
+    ) >= 0.97
+    assert ui_element_identity_compatible(
+        "manual d.note no",
+        ["Manual Delivery Note No"],
     )
 
 

@@ -16,12 +16,14 @@ from pipeline.pdf_rag import (
     _context_doc_limit,
     _document_topic_rank,
     _document_order_key,
+    _mixed_module_overview_requested,
     _module_level_overview_requested,
     _normalize_answer_contract,
     _normalize_grounded_answer_contract,
     _normalize_markdown_lists,
     _pdf_memory_context,
     _promote_broad_module_contract,
+    _promote_scoped_module_overview_contract,
     _prioritize_resolved_evidence,
     _select_images_for_visual_support,
     _shown_image_identities,
@@ -201,6 +203,9 @@ def test_explicit_summary_form_title_beats_its_parent_form():
         _doc("QUOTATION INQUIRY SUMMARY", "quotation inquiry", "summary"),
     )
 
+    assert service.resolve_explicit_module_title(
+        "QUOTATION INQUIRY SUMMARY"
+    ) == "QUOTATION INQUIRY SUMMARY"
     assert service.resolve_explicit_module_title(
         "explain the quotation inquiry summary"
     ) == "QUOTATION INQUIRY SUMMARY"
@@ -473,6 +478,46 @@ def test_requested_controls_force_field_scope_when_planner_returns_overview():
     )["aspects"] == ["overview", "fields"]
 
 
+def test_mixed_form_overview_and_requested_controls_requires_intro_sentence():
+    rules = _answer_contract_prompt_rules({
+        "aspects": ["overview", "fields"],
+        "detail_level": "brief",
+        "requested_entities": [
+            {
+                "name": "Create Quotation",
+                "entity_type": "button",
+                "evidence": "create quotation",
+            },
+            {
+                "name": "GST Enable",
+                "entity_type": "toggle",
+                "evidence": "gst enable",
+            },
+        ],
+    })
+
+    assert "mixed form-overview plus specific UI-element request" in rules
+    assert "Start with one compact sentence" in rules
+    assert "Do not replace the overview sentence with only a field/control inventory" in rules
+
+
+def test_pure_requested_controls_do_not_force_form_overview_intro():
+    rules = _answer_contract_prompt_rules({
+        "aspects": ["fields"],
+        "detail_level": "brief",
+        "requested_entities": [
+            {
+                "name": "GST Enable",
+                "entity_type": "toggle",
+                "evidence": "gst enable",
+            },
+        ],
+    })
+
+    assert "mixed form-overview plus specific UI-element request" not in rules
+    assert "Start with one compact sentence" not in rules
+
+
 def test_requested_controls_rank_control_evidence_before_overview():
     contract = {
         "aspects": ["overview"],
@@ -685,6 +730,68 @@ def test_broad_field_contract_adds_parent_overview_without_named_elements():
     assert promoted["aspects"] == ["fields", "overview"]
 
 
+def test_mixed_form_details_and_controls_retains_parent_overview():
+    promoted = _promote_scoped_module_overview_contract(
+        {
+            "aspects": ["fields"],
+            "detail_level": "brief",
+            "requested_entities": [
+                {
+                    "name": "Create Quotation",
+                    "entity_type": "button",
+                    "evidence": "create quotation",
+                },
+                {
+                    "name": "GST Enable",
+                    "entity_type": "button",
+                    "evidence": "gst enable buttons",
+                },
+            ],
+        },
+        (
+            "give me details about the quotation enquiry form and give me "
+            "detail about create quotation and gst enable buttons"
+        ),
+        "QUOTATION INQUIRY",
+    )
+
+    assert promoted["aspects"] == ["fields", "overview"]
+    assert len(promoted["requested_entities"]) == 2
+
+
+def test_mixed_form_details_and_controls_is_not_module_level_overview():
+    contract = {
+        "aspects": ["fields", "overview"],
+        "detail_level": "brief",
+        "requested_entities": [
+            {"name": "GST Enable", "entity_type": "button"},
+        ],
+    }
+
+    assert not _module_level_overview_requested(contract)
+    assert _mixed_module_overview_requested(contract)
+
+
+def test_explicit_module_named_field_does_not_become_scoped_overview():
+    contract = {
+        "aspects": ["fields"],
+        "detail_level": "brief",
+        "requested_entities": [{
+            "name": "Product Type",
+            "entity_type": "field",
+            "evidence": "product type field",
+        }],
+    }
+
+    promoted = _promote_scoped_module_overview_contract(
+        contract,
+        "give me details about product type field in the product type form",
+        "PRODUCT TYPE",
+    )
+
+    assert promoted == contract
+
+
 def test_module_overview_contract_broadens_definition_topic_hint():
     contract = {"aspects": ["fields", "overview"]}
 
@@ -693,6 +800,17 @@ def test_module_overview_contract_broadens_definition_topic_hint():
         _topic_hint_for_answer_scope("definition", contract),
         0,
     ) == _context_doc_limit("informational", 0)
+
+
+def test_mixed_module_overview_contract_broadens_definition_topic_hint():
+    contract = {
+        "aspects": ["fields", "overview"],
+        "requested_entities": [
+            {"name": "GST Enable", "entity_type": "button"},
+        ],
+    }
+
+    assert _topic_hint_for_answer_scope("definition", contract) == "informational"
 
 
 def test_module_overview_catalog_context_includes_representative_elements():
@@ -1039,7 +1157,7 @@ def test_explicit_module_resolution_tolerates_catalog_spelling_variant():
     )
 
 
-def test_explicit_module_resolution_does_not_join_separate_field_labels():
+def test_explicit_module_resolution_uses_scoped_form_alias_not_field_labels():
     service = _service_with_docs(
         _doc("QUOTATION CREATION", "quotation", "header"),
         _doc("CUSTOMER TYPE", "customer type", "header"),
@@ -1050,8 +1168,138 @@ def test_explicit_module_resolution_does_not_join_separate_field_labels():
         "and gst enable buttons in the quotation form"
     )
 
-    assert service.resolve_explicit_module_title(query) is None
+    assert service.resolve_explicit_module_title(query) == "QUOTATION CREATION"
     assert service._plausible_module_mentions(query) == []
+
+
+def test_scoped_form_alias_beats_requested_sibling_navigation_label():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION CREATION", "quotation", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation revision", "summary"),
+    )
+    query = (
+        "give me detail about the quotation form and what is the use of "
+        "discount with nettotal and add new field and quotation enquiry button"
+    )
+    requested_entities = [
+        {
+            "name": "Discount With NetTotal",
+            "entity_type": "button",
+            "evidence": "discount with nettotal",
+        },
+        {
+            "name": "Add New Field",
+            "entity_type": "button",
+            "evidence": "add new field",
+        },
+        {
+            "name": "Quotation Enquiry Button",
+            "entity_type": "button",
+            "evidence": "quotation enquiry button",
+        },
+    ]
+
+    assert service._resolve_module_from_scope_phrase(query) == "QUOTATION CREATION"
+    assert service.resolve_explicit_module_title(query) == "QUOTATION CREATION"
+    assert service._resolve_explicit_ui_module(
+        query,
+        "QUOTATION INQUIRY",
+        requested_entities,
+    ) == "QUOTATION CREATION"
+
+
+def test_source_route_evidence_grounds_scoped_form_over_sibling_button_label():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION CREATION", "quotation", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation revision", "summary"),
+    )
+    service._available = True
+    service._workflow_routes = []
+
+    evidence = service.source_route_planning_evidence(
+        "give me detail about the quotation form and what is the use of "
+        "discount with nettotal and add new field and quotation enquiry button"
+    )
+
+    assert evidence["grounded_module"] == "QUOTATION CREATION"
+
+
+def test_scoped_form_prefers_entry_title_over_unmentioned_summary_alias():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION CREATION", "quotation inquiry", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation", "summary"),
+    )
+    query = (
+        "give me detail about the quotation form and what is the use of "
+        "discount with nettotal and add new field and quotation enquiry button"
+    )
+
+    assert service._module_section_aliases()["quotation"] == [
+        "QUOTATION REVISION SUMMARY"
+    ]
+    assert service._resolve_module_from_scope_phrase(query) == "QUOTATION CREATION"
+    assert service.resolve_explicit_module_title(query) == "QUOTATION CREATION"
+
+
+def test_exact_scoped_module_title_beats_section_alias_from_sibling():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION CREATION", "quotation inquiry", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation", "summary"),
+    )
+    query = "give me detail about the quotation enquiry form"
+
+    assert service._resolve_module_from_scope_phrase(query) == "QUOTATION INQUIRY"
+    assert service.resolve_explicit_module_title(query) == "QUOTATION INQUIRY"
+
+
+def test_source_route_evidence_current_scoped_title_beats_active_document():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("QUOTATION CREATION", "quotation inquiry", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation", "summary"),
+    )
+    service._available = True
+
+    evidence = service.source_route_planning_evidence(
+        "give me detail about the quotation enquiry form",
+        active_module_title="QUOTATION CREATION",
+    )
+
+    assert evidence["grounded_module"] == "QUOTATION INQUIRY"
+    assert evidence["module_candidates"][0] == "QUOTATION CREATION"
+
+
+def test_scoped_summary_phrase_keeps_matching_summary_module():
+    service = _service_with_docs(
+        _doc("QUOTATION CREATION", "quotation inquiry", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation", "summary"),
+    )
+
+    assert (
+        service.resolve_explicit_module_title(
+            "give me detail about the quotation revision summary form"
+        )
+        == "QUOTATION REVISION SUMMARY"
+    )
+
+
+def test_workflow_target_alias_resolves_to_scoped_entry_module():
+    service = _service_with_docs(
+        _doc("QUOTATION CREATION", "quotation inquiry", "overview"),
+        _doc("QUOTATION REVISION SUMMARY", "quotation", "summary"),
+    )
+
+    assert service._canonical_workflow_target_title("Quotation") == (
+        "QUOTATION CREATION"
+    )
+    assert service._workflow_targets_module(
+        {"target": "Quotation"},
+        "QUOTATION CREATION",
+    )
 
 
 def test_explicit_module_resolution_keeps_coherent_catalog_title():
@@ -2985,7 +3233,7 @@ def test_independent_form_mention_overrides_module_words_inside_controls():
 
     initial_module = service.resolve_explicit_module_title(query)
 
-    assert initial_module == "SALES ORDER"
+    assert initial_module == "SALES INVOICE"
     assert service._resolve_explicit_ui_module(
         query,
         initial_module,
@@ -3023,7 +3271,7 @@ def test_validated_module_beats_weaker_generic_scope_alias():
     explicit_module = service.resolve_explicit_module_title(query)
 
     assert explicit_module == "QUOTATION INQUIRY"
-    assert service._resolve_module_from_scope_phrase(query) == "LEDGER ENQUIRY"
+    assert service._resolve_module_from_scope_phrase(query) == "QUOTATION INQUIRY"
     assert service._resolve_explicit_ui_module(
         query,
         explicit_module,
@@ -3096,6 +3344,126 @@ def test_field_only_module_words_still_require_form_clarification():
         query,
         service.resolve_explicit_module_title(query),
         requested_entities,
+    ) is None
+
+
+def test_ambiguous_bare_module_fragment_clarifies_before_retrieval():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("LEDGER ENQUIRY", "ledger enquiry", "overview"),
+    )
+    service._available = True
+    service._workflow_routes = []
+    service._hybrid_search = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("ambiguous partial module should clarify before retrieval")
+    )
+
+    result = service.query("give me details about the enquiry")
+
+    assert result["type"] == "clarification"
+    assert result["field"] == "pdf_module"
+    assert result["allow_free_text"] is False
+    assert result["input_locked"] is True
+    assert result["disable_input_until_choice"] is True
+    assert result["selection_required"] is True
+    assert result["choice_input_mode"] == "buttons_only"
+    assert {option["value"] for option in result["options"][:-1]} == {
+        "QUOTATION INQUIRY",
+        "LEDGER ENQUIRY",
+    }
+    assert result["options"][-1]["value"] == "cancel"
+
+
+def test_ambiguous_scoped_module_fragment_clarifies_before_retrieval():
+    service = _service_with_docs(
+        _doc("QUOTATION INQUIRY", "quotation inquiry", "overview"),
+        _doc("LEDGER ENQUIRY", "ledger enquiry", "overview"),
+    )
+    service._available = True
+    service._workflow_routes = []
+    service._hybrid_search = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("ambiguous scoped fragment should clarify before retrieval")
+    )
+
+    result = service.query("give me details about the enquiry form")
+
+    assert result["type"] == "clarification"
+    assert result["field"] == "pdf_module"
+    assert result["allow_free_text"] is False
+    assert result["input_locked"] is True
+    assert result["options"][-1]["value"] == "cancel"
+    assert {option["value"] for option in result["options"][:-1]} == {
+        "QUOTATION INQUIRY",
+        "LEDGER ENQUIRY",
+    }
+
+
+def test_ambiguous_invoice_fragment_clarifies_with_catalog_options():
+    service = _service_with_docs(
+        _doc("SALES INVOICE", "sales invoice", "overview"),
+        _doc("PROFORMA INVOICE", "proforma invoice", "overview"),
+        _doc("MANUAL INVOICE", "manual invoice", "overview"),
+    )
+    service._available = True
+    service._workflow_routes = []
+    service._hybrid_search = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("ambiguous invoice request should clarify before retrieval")
+    )
+
+    result = service.query("give me invoice")
+
+    assert result["type"] == "clarification"
+    assert result["field"] == "pdf_module"
+    assert result["allow_free_text"] is False
+    assert result["input_locked"] is True
+    assert result["options"][-1]["value"] == "cancel"
+    assert {option["value"] for option in result["options"][:-1]} == {
+        "SALES INVOICE",
+        "PROFORMA INVOICE",
+        "MANUAL INVOICE",
+    }
+
+
+def test_ambiguous_fragment_with_form_scope_clarifies():
+    service = _service_with_docs(
+        _doc("SALES INVOICE", "sales invoice", "overview"),
+        _doc("PROFORMA INVOICE", "proforma invoice", "overview"),
+    )
+
+    result = service._ambiguous_module_reference_clarification(
+        "what is the use of invoice form"
+    )
+
+    assert result["type"] == "clarification"
+    assert result["field"] == "pdf_module"
+    assert result["allow_free_text"] is False
+    assert result["input_locked"] is True
+    assert result["options"][-1]["value"] == "cancel"
+    assert {option["value"] for option in result["options"][:-1]} == {
+        "SALES INVOICE",
+        "PROFORMA INVOICE",
+    }
+
+
+def test_full_module_title_does_not_trigger_fragment_clarification():
+    service = _service_with_docs(
+        _doc("SALES INVOICE", "sales invoice", "overview"),
+        _doc("PROFORMA INVOICE", "proforma invoice", "overview"),
+    )
+
+    assert service._ambiguous_module_reference_clarification(
+        "give me details about the sales invoice form"
+    ) is None
+
+
+def test_field_label_does_not_trigger_fragment_module_clarification():
+    service = _service_with_docs(
+        _doc("SALES INVOICE", "sales invoice", "header"),
+        _doc("SALES RETURN", "sales return", "header"),
+    )
+
+    assert service._ambiguous_module_reference_clarification(
+        "what is the use of sales invoice no field"
     ) is None
 
 
@@ -3995,3 +4363,86 @@ def test_legacy_history_control_can_match_canonical_source_label():
     )
 
     assert controls[0]["placement_labels"] == ["Purchase Receiving"]
+
+
+def test_requested_ui_element_coverage_uses_focused_alias_for_grouped_labels():
+    doc = _ui_doc(
+        "Quotation / Delivery Note / Mobile View / Quotation Button / "
+        "Quotation Link / Quotation No / PONO / File No / Service Enquiry No",
+        "Quotation button opens the quotation selection workflow.",
+    )
+    doc.metadata["section"] = "sales order"
+    doc.metadata["module_title"] = "SALES ORDER"
+    doc.metadata["entity_names"] = [
+        "Quotation",
+        "Delivery Note",
+        "Mobile View",
+        "Quotation Button",
+        "Quotation Link",
+        "Quotation No",
+        "PONO",
+        "File No",
+        "Service Enquiry No",
+    ]
+    doc.metadata["chunk_id"] = "quotation-group"
+    doc.metadata["parent_id"] = "quotation-group"
+    service = _service_with_docs(doc)
+
+    _selected, _parents, coverage = service._resolve_ui_element_evidence(
+        "SALES ORDER",
+        [{"name": "quotation"}],
+    )
+
+    assert coverage[0]["status"] == "supported"
+    assert coverage[0]["matched_name"] == "Quotation"
+    assert "Delivery Note" not in coverage[0]["matched_name"]
+    assert "PONO" not in coverage[0]["matched_name"]
+
+
+def test_active_followup_scope_is_not_replaced_by_module_name_inside_ui_label():
+    service = _service_with_docs(
+        _doc("DELIVERY NOTE", "delivery note", "overview"),
+        _doc("SALES INVOICE", "sales invoice", "overview"),
+    )
+
+    forced = service._effective_forced_module_title(
+        "what is the use of sales invoice button and manual d.note no",
+        "DELIVERY NOTE",
+        "SALES INVOICE",
+        [
+            {
+                "name": "sales invoice button",
+                "entity_type": "button",
+                "evidence": "sales invoice button",
+            },
+            {
+                "name": "manual d.note no",
+                "entity_type": "field",
+                "evidence": "manual d.note no",
+            },
+        ],
+    )
+
+    assert forced == "DELIVERY NOTE"
+
+
+def test_active_followup_scope_can_switch_when_new_form_is_named_outside_ui_label():
+    service = _service_with_docs(
+        _doc("DELIVERY NOTE", "delivery note", "overview"),
+        _doc("SALES INVOICE", "sales invoice", "overview"),
+    )
+
+    forced = service._effective_forced_module_title(
+        "what is the use of distribution button in the sales invoice form",
+        "DELIVERY NOTE",
+        "SALES INVOICE",
+        [
+            {
+                "name": "distribution button",
+                "entity_type": "button",
+                "evidence": "distribution button",
+            },
+        ],
+    )
+
+    assert forced == "SALES INVOICE"

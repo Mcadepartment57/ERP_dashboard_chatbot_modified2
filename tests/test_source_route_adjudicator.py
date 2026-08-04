@@ -429,6 +429,49 @@ def test_reusable_plan_resolves_spelling_variant_to_indexed_candidate():
     assert judgment.documentation_plan["interaction_evidence"] == ""
 
 
+def test_grounded_module_overrides_llm_plan_candidate_for_documentation_plan():
+    client, _ = _client(json.dumps({
+        "route": PDF_LABEL,
+        "requested_interaction": "documentation",
+        "confidence": 0.99,
+        "basis": "current_request",
+        "reason": "asks for form documentation",
+        "documentation_plan": {
+            "interaction_target": "documentation_content",
+            "interaction_evidence": "",
+            "intents": ["field_info"],
+            "module": "QUOTATION REVISION SUMMARY",
+            "response_contract": {
+                "aspects": ["overview", "fields"],
+                "detail_level": "brief",
+                "visual_support": "none",
+                "requested_entities": [
+                    {
+                        "name": "Quotation Enquiry Button",
+                        "entity_type": "button",
+                        "evidence": "quotation enquiry button",
+                    }
+                ],
+            },
+        },
+    }))
+
+    judgment = adjudicate_source_route(
+        "give me detail about the quotation form and quotation enquiry button",
+        client=client,
+        model="test-model",
+        documentation_candidates=[
+            "QUOTATION INQUIRY",
+            "QUOTATION CREATION",
+            "QUOTATION REVISION SUMMARY",
+        ],
+        grounded_documentation_module="QUOTATION CREATION",
+    )
+
+    assert judgment.route == PDF_LABEL
+    assert judgment.documentation_plan["module"] == "QUOTATION CREATION"
+
+
 def test_live_screen_target_corrects_view_list_plan_without_another_llm_call():
     client, completions = _client(json.dumps({
         "route": PDF_LABEL,

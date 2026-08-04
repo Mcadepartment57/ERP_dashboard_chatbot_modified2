@@ -2006,11 +2006,166 @@ async def chat(request: Request, body: ChatRequest):
                 )
                 _is_pdf_module_reply = _clar_field == "pdf_module"
                 if _is_pdf_module_reply:
-                    _validated_pdf_module_reply = (
-                        pdf_rag_service.resolve_explicit_module_title(query)
-                        if pdf_rag_service.is_available
-                        else None
+                    _pdf_module_options = (
+                        _stored_cp.get("options") or []
+                        if isinstance(_stored_cp, dict)
+                        else []
                     )
+                    _pdf_module_allow_free_text = bool(
+                        _stored_cp.get("allow_free_text", False)
+                    )
+                    _option_selected_module = None
+                    try:
+                        _option_index = int((query or "").strip()) - 1
+                        if 0 <= _option_index < len(_pdf_module_options):
+                            _option = _pdf_module_options[_option_index]
+                            _option_selected_module = str(
+                                _option.get("value")
+                                or _option.get("label")
+                                or ""
+                            ).strip()
+                    except (TypeError, ValueError):
+                        _reply_norm = " ".join(
+                            (query or "").strip().lower().split()
+                        )
+                        for _option in _pdf_module_options:
+                            _label_norm = " ".join(
+                                str(_option.get("label") or "")
+                                .strip()
+                                .lower()
+                                .split()
+                            )
+                            _value_norm = " ".join(
+                                str(_option.get("value") or "")
+                                .strip()
+                                .lower()
+                                .split()
+                            )
+                            if (
+                                _reply_norm
+                                and _reply_norm in {_label_norm, _value_norm}
+                            ):
+                                _option_selected_module = str(
+                                    _option.get("value")
+                                    or _option.get("label")
+                                    or ""
+                                ).strip()
+                                break
+                    _reply_norm = " ".join(
+                        (query or "").strip().lower().split()
+                    )
+                    _cancel_terms = {
+                        "cancel",
+                        "cancel option",
+                        "clear",
+                        "reset",
+                        "nevermind",
+                        "never mind",
+                        "ignore",
+                    }
+                    if (
+                        _reply_norm in _cancel_terms
+                        or str(_option_selected_module or "").strip().lower()
+                        == "cancel"
+                    ):
+                        log.info(
+                            "PDF MODULE CLARIFICATION: cancelled by user"
+                        )
+                        session.pending_agent_clarification = False
+                        msg = (
+                            "Okay, I cleared that pending clarification. "
+                            "What would you like to check next?"
+                        )
+                        _save_and_respond(session, msg)
+                        _db_update_bot(user_msg_id, msg)
+                        _save_log(
+                            db_conv_id,
+                            user_msg_id,
+                            intent=Intent.UNKNOWN,
+                            session=session,
+                        )
+                        _log_query_summary()
+                        _charge_tokens()
+                        return _with_quota({
+                            "type": "text",
+                            "response": msg,
+                            "input_locked": False,
+                            "conversation_id": db_conv_id,
+                            "message_id": user_msg_id,
+                        })
+                    if (
+                        not _option_selected_module
+                        and not _pdf_module_allow_free_text
+                    ):
+                        _clarification_question = _stored_cp.get(
+                            "question",
+                            "Which form or module are you referring to?",
+                        )
+                        log.info(
+                            "PDF MODULE CLARIFICATION: free text blocked "
+                            "while choices are locked query=%r",
+                            query[:100],
+                        )
+                        _save_and_respond(session, _clarification_question)
+                        _db_update_bot(
+                            user_msg_id,
+                            _clarification_question,
+                        )
+                        _save_log(
+                            db_conv_id,
+                            user_msg_id,
+                            intent=Intent.UNKNOWN,
+                            session=session,
+                        )
+                        _log_query_summary()
+                        _charge_tokens()
+                        return _with_quota({
+                            "type": "clarification",
+                            "response": _clarification_question,
+                            "options": _pdf_module_options,
+                            "field": "pdf_module",
+                            "allow_free_text": False,
+                            "input_locked": _stored_cp.get(
+                                "input_locked",
+                                True,
+                            ),
+                            "disable_input_until_choice": _stored_cp.get(
+                                "disable_input_until_choice",
+                                True,
+                            ),
+                            "selection_required": _stored_cp.get(
+                                "selection_required",
+                                True,
+                            ),
+                            "choice_input_mode": _stored_cp.get(
+                                "choice_input_mode",
+                                "buttons_only",
+                            ),
+                            "lock_reason": _stored_cp.get(
+                                "lock_reason",
+                                "",
+                            ),
+                            "conversation_id": db_conv_id,
+                            "message_id": user_msg_id,
+                        })
+                    if _option_selected_module and pdf_rag_service.is_available:
+                        _validated_pdf_module_reply = (
+                            pdf_rag_service.canonical_module_title(
+                                _option_selected_module
+                            )
+                            or pdf_rag_service.resolve_explicit_module_title(
+                                _option_selected_module
+                            )
+                            or _option_selected_module
+                        )
+                    elif _pdf_module_allow_free_text:
+                        _validated_pdf_module_reply = (
+                            pdf_rag_service.resolve_explicit_module_title(query)
+                            if pdf_rag_service.is_available
+                            else None
+                        )
+                    else:
+                        _validated_pdf_module_reply = None
                     if not _validated_pdf_module_reply:
                         _clarification_question = _stored_cp.get(
                             "question",
@@ -2037,13 +2192,26 @@ async def chat(request: Request, body: ChatRequest):
                         return _with_quota({
                             "type": "clarification",
                             "response": _clarification_question,
-                            "options": [],
+                            "options": _pdf_module_options,
                             "field": "pdf_module",
-                            "allow_free_text": True,
-                            "input_locked": False,
-                            "disable_input_until_choice": False,
-                            "selection_required": False,
-                            "choice_input_mode": "free_text",
+                            "allow_free_text": _pdf_module_allow_free_text,
+                            "input_locked": _stored_cp.get(
+                                "input_locked",
+                                False,
+                            ),
+                            "disable_input_until_choice": _stored_cp.get(
+                                "disable_input_until_choice",
+                                False,
+                            ),
+                            "selection_required": _stored_cp.get(
+                                "selection_required",
+                                False,
+                            ),
+                            "choice_input_mode": _stored_cp.get(
+                                "choice_input_mode",
+                                "free_text",
+                            ),
+                            "lock_reason": _stored_cp.get("lock_reason", ""),
                             "conversation_id": db_conv_id,
                             "message_id": user_msg_id,
                         })
@@ -2508,6 +2676,7 @@ async def chat(request: Request, body: ChatRequest):
                     "disable_input_until_choice",
                     "selection_required",
                     "choice_input_mode",
+                    "lock_reason",
                 ):
                     if _clarification_key in _cp:
                         _clarification_response[_clarification_key] = _cp[
